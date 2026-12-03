@@ -102,6 +102,7 @@ Other global options (valid before or after the subcommand):
 | `-o, --output text|json|toon` | Output format (default `text`; can also be set in the config file) |
 | `--json` | Shorthand for `--output json` |
 | `--jq '<filter>'` | Apply a [jq](https://jqlang.github.io/jq/) expression to the JSON value before rendering (built-in; no `jq` binary needed) |
+| `--no-login` | Never start an OAuth login automatically; fail on HTTP 401 instead |
 | `--timeout <secs>` | Per-request timeout (default 60) |
 
 ### Subcommands
@@ -117,6 +118,9 @@ Other global options (valid before or after the subcommand):
 | `prompt <name> [--arg k=v]...` | Render a prompt |
 | `info` | Server name, version, negotiated protocol version and capabilities |
 | `servers` | List servers from the config file (doesn't connect) |
+| `auth login [--device]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
+| `auth status` | Show stored sign-in state (never prints tokens) |
+| `auth logout [--all]` | Forget stored tokens and the registered client |
 
 ### Calling tools
 
@@ -241,6 +245,79 @@ mcp2cli -s remote tools
 mcp2cli -s everything call echo --arg message=hi
 ```
 
+## OAuth
+
+`mcp2cli` implements the [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)
+for HTTP servers, so remote servers such as Linear or Notion work without hand-made tokens. It always identifies as
+itself (`client_name` = `mcp2cli`) and never borrows another application's client id.
+
+```sh
+mcp2cli auth login --http https://mcp.example.com/mcp   # opens your browser
+mcp2cli --http https://mcp.example.com/mcp tools        # uses the stored token, refreshes it when needed
+mcp2cli auth status                                     # who am I signed in to? (no secrets shown)
+mcp2cli auth logout --http https://mcp.example.com/mcp
+mcp2cli auth login -s remote --device                   # headless machine: enter a code on another device
+```
+
+You usually do not even need `auth login`: when a command gets HTTP 401 and you are at an interactive terminal,
+mcp2cli starts the login itself and then retries. Pass `--no-login` (or run without a terminal) to get the error
+instead, together with the exact `auth login` command to run.
+
+How it works:
+
+1. **Discovery.** The `WWW-Authenticate: Bearer resource_metadata="…"` header of the 401 points at the server's
+   Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)); without it we try
+   `/.well-known/oauth-protected-resource[/path]`. That names the authorization server, whose metadata is read from
+   `/.well-known/oauth-authorization-server` ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)) or OpenID Connect
+   discovery. Servers with no metadata at all get the legacy defaults (`/authorize`, `/token`, `/register`).
+2. **Client registration.** If you did not configure a `client_id`, mcp2cli registers itself with Dynamic Client
+   Registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) as a public client named `mcp2cli`, with a
+   `http://127.0.0.1:<port>/callback` redirect URI. The registration is cached and reused on later logins.
+3. **Authorization Code + PKCE (S256)** with a loopback redirect on `127.0.0.1` (random port). The browser is opened
+   with `xdg-open` / `open` / `start`, or the command in `$MCP2CLI_BROWSER` / `$BROWSER`; the URL is always printed so
+   you can open it yourself. mcp2cli refuses authorization servers that do not advertise S256.
+4. **Device Authorization Grant** ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) with `auth login --device`:
+   prints a URL and a code, then polls. Needs a server that advertises `device_authorization_endpoint`.
+5. Every authorization and token request carries the `resource` parameter ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707))
+   set to the MCP server URL. Scopes: `oauth.scopes` from the config, else the `scope` of the 401 challenge, else the
+   resource metadata's `scopes_supported`, else none.
+6. **Refresh.** Expired access tokens are renewed with the refresh token (rotated refresh tokens are saved). If the
+   server rejects a token, or the refresh token is dead, mcp2cli logs in again (interactive) or tells you to.
+
+An explicit `Authorization` header (`--header`, or `headers` in the config) always wins: OAuth is then not used at all.
+OAuth endpoints must be HTTPS (plain HTTP is only accepted for localhost, for development).
+
+### OAuth per-server config
+
+Everything is optional; the defaults need no configuration at all.
+
+```toml
+[servers.remote]
+http = "https://example.com/mcp"
+# Only for servers without Dynamic Client Registration, or to use a client you registered yourself:
+oauth = { client_id = "abc123", client_secret = "${EXAMPLE_CLIENT_SECRET}", scopes = ["read", "write"], auth_server = "https://auth.example.com" }
+```
+
+| Key | Meaning |
+|-----|---------|
+| `client_id` | Pre-registered client id (skips Dynamic Client Registration) |
+| `client_secret` | Secret for a confidential client; supports `${VAR}` and `$(command)`, expanded only when needed and never copied into the credentials file |
+| `scopes` | Scopes to request (overrides what the server suggests) |
+| `auth_server` | Authorization server issuer URL (overrides the resource metadata) |
+| `redirect_port` | Fixed loopback port for the redirect URI (default: random). Use it when your pre-registered client needs an exact redirect URI such as `http://127.0.0.1:8123/callback` |
+
+A top-level `credentials = "/path/to/credentials.toml"` in `servers.toml` moves the credentials file.
+
+### Where tokens are stored
+
+Tokens and registered clients live in `~/.config/mcp2cli/credentials.toml` (next to `servers.toml`; the `credentials`
+config key or `$MCP2CLI_CREDENTIALS` override the path, the environment variable winning). The file is keyed by server
+URL, written atomically with mode `0600`, and kept separate from `servers.toml` so you can share the latter.
+`mcp2cli auth status` never prints tokens. `auth logout` deletes the entry (tokens and registered client) locally.
+
+Environment variables: `MCP2CLI_CREDENTIALS` (credentials path), `MCP2CLI_BROWSER` / `BROWSER` (browser command; the
+URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login regardless of whether a terminal is attached).
+
 ## Protocol notes
 
 * JSON-RPC 2.0, MCP protocol version `2025-06-18` (the server may negotiate a different one).
@@ -252,7 +329,10 @@ mcp2cli -s everything call echo --arg message=hi
 
 ## Limitations
 
-* No OAuth flow: for protected HTTP servers pass a token with `--header`.
+* OAuth: no token revocation on `auth logout` (tokens are only forgotten locally); no `private_key_jwt` /
+  mTLS client authentication; only the first listed authorization server is used; the loopback redirect and
+  the device grant need a server that allows them (some require a pre-registered `client_id`, see [OAuth](#oauth)).
+  Step-up authorization (`insufficient_scope`, HTTP 403) is not automated: run `auth login` again with `scopes` set.
 * Each invocation starts a fresh session (spawns the stdio server / initializes HTTP again).
 * The legacy HTTP+SSE transport (pre-2025-03) is not supported.
 * Server-initiated features (sampling, roots, elicitation, subscriptions, progress/log notifications) are not handled.
@@ -263,7 +343,7 @@ mcp2cli -s everything call echo --arg message=hi
 ```sh
 cargo build --release
 cargo clippy --all-targets -- -D warnings
-cargo test                 # unit tests + end-to-end tests against a mock stdio server and a mock HTTP server
+cargo test                 # unit tests + end-to-end tests against mock stdio / HTTP / OAuth (auth + MCP) servers
 ./scripts/smoke.sh         # needs node/npx: runs against @modelcontextprotocol/server-everything
 shellcheck -s sh install.sh
 ./scripts/test-install.sh  # installs into a throwaway HOME for each harness

@@ -12,17 +12,21 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+getrandom = "0.4.3"
 jaq-core = "3.1"
 jaq-json = { version = "2.0", features = ["serde"] }
 jaq-std = "3.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 shell-words = "1"
-tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "time", "fs"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "time", "fs", "net"] }
 toml = "0.8"
 toon-format = { version = "0.7", default-features = false }
+url = "2"
 
 [profile.release]
 lto = true

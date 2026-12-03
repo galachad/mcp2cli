@@ -15,8 +15,28 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Config {
     /// Default output format (`text`, `json`, or `toon`) when `-o` / `--json` are not given.
     pub output: Option<String>,
+    /// Where OAuth tokens and registered clients are stored
+    /// (default: `credentials.toml` next to the config file, or `$MCP2CLI_CREDENTIALS`).
+    pub credentials: Option<String>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
+}
+
+/// Optional per-server OAuth overrides. Values may use `${VAR}` and `$(command)`;
+/// they are expanded only when OAuth is actually needed.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthEntry {
+    /// Pre-registered client id (skips Dynamic Client Registration).
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    /// Scopes to request (overrides the server's `scope` hint / `scopes_supported`).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Authorization server issuer URL (overrides Protected Resource Metadata).
+    pub auth_server: Option<String>,
+    /// Fixed loopback port for the redirect URI (default: random).
+    pub redirect_port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -35,6 +55,8 @@ pub struct ServerEntry {
     pub headers: BTreeMap<String, String>,
     /// Optional per-server output format, overriding the top-level `output`.
     pub output: Option<String>,
+    /// OAuth overrides (HTTP servers only).
+    pub oauth: Option<OAuthEntry>,
 }
 
 /// How to reach a server, fully resolved.
@@ -48,7 +70,15 @@ pub enum Target {
     Http {
         url: String,
         headers: Vec<(String, String)>,
+        oauth: OAuthEntry,
     },
+}
+
+/// True if any header is `Authorization` (case-insensitive): explicit auth beats OAuth.
+pub fn has_authorization(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -278,6 +308,9 @@ fn wait_with_timeout(
 
 impl ServerEntry {
     pub fn to_target(&self) -> Result<Target> {
+        if self.oauth.is_some() && self.http.is_none() {
+            bail!("`oauth` is only valid for `http` servers");
+        }
         match (&self.stdio, &self.command, &self.http) {
             (Some(cmd), None, None) => {
                 let mut parts = shell_words::split(&expand_env(cmd)?)
@@ -313,6 +346,7 @@ impl ServerEntry {
                         ))
                     })
                     .collect::<Result<_>>()?,
+                oauth: self.oauth.clone().unwrap_or_default(),
             }),
             _ => bail!("a server needs exactly one of `stdio`, `command` or `http`"),
         }
@@ -548,7 +582,7 @@ env = { TOKEN = "$(printf secret)" }
         )
         .unwrap();
         match cfg.servers["remote"].to_target().unwrap() {
-            Target::Http { url, headers } => {
+            Target::Http { url, headers, .. } => {
                 assert_eq!(url, "https://example.com/mcp");
                 assert_eq!(headers, [("Authorization".into(), "Bearer tok".into())]);
             }
@@ -577,5 +611,52 @@ headers = { Authorization = "Bearer $(printf 'nope' >&2; exit 1)" }
         assert!(msg.contains("header 'Authorization'"), "{msg}");
         assert!(msg.contains("nope"), "{msg}");
         assert!(msg.contains("exited with status 1"), "{msg}");
+    }
+
+    #[test]
+    fn oauth_table_parses_and_is_http_only() {
+        let cfg = parse(
+            r#"
+credentials = "/tmp/creds.toml"
+
+[servers.remote]
+http = "https://example.com/mcp"
+oauth = { client_id = "abc", client_secret = "${SECRET}", scopes = ["a", "b"], auth_server = "https://auth.example.com", redirect_port = 8123 }
+
+[servers.plain]
+http = "https://example.com/mcp"
+
+[servers.bad]
+stdio = "foo"
+oauth = { client_id = "x" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.credentials.as_deref(), Some("/tmp/creds.toml"));
+        match cfg.servers["remote"].to_target().unwrap() {
+            Target::Http { oauth, .. } => {
+                assert_eq!(oauth.client_id.as_deref(), Some("abc"));
+                // not expanded at parse time
+                assert_eq!(oauth.client_secret.as_deref(), Some("${SECRET}"));
+                assert_eq!(oauth.scopes, ["a", "b"]);
+                assert_eq!(oauth.redirect_port, Some(8123));
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+        match cfg.servers["plain"].to_target().unwrap() {
+            Target::Http { oauth, .. } => assert_eq!(oauth, OAuthEntry::default()),
+            t => panic!("unexpected {t:?}"),
+        }
+        assert!(cfg.servers["bad"].to_target().is_err());
+        assert!(parse("[servers.x]\nhttp = \"u\"\noauth = { nope = 1 }").is_err());
+    }
+
+    #[test]
+    fn detects_explicit_authorization_header() {
+        let h = |k: &str| vec![(k.to_string(), "v".to_string())];
+        assert!(has_authorization(&h("Authorization")));
+        assert!(has_authorization(&h("authorization")));
+        assert!(!has_authorization(&h("X-Authorization")));
+        assert!(!has_authorization(&[]));
     }
 }

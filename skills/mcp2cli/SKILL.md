@@ -25,7 +25,23 @@ mcp2cli --http https://example.com/mcp --header "Authorization: Bearer $TOKEN" t
 mcp2cli -s everything call echo --arg message=hi
 ```
 
-Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60), `--config FILE` or `$MCP2CLI_CONFIG`.
+Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60), `--config FILE` or `$MCP2CLI_CONFIG`, `--no-login` (never start an OAuth login).
+
+## OAuth (HTTP servers)
+
+For servers that answer HTTP 401 with an OAuth challenge, mcp2cli handles the whole MCP authorization flow itself (discovery, dynamic client registration as client `mcp2cli`, PKCE, `resource` parameter, refresh). **No token or client id is needed.**
+
+```sh
+mcp2cli auth login --http https://mcp.example.com/mcp   # or: auth login -s NAME   (opens a browser)
+mcp2cli auth login -s NAME --device                      # headless: prints a URL + code, then polls
+mcp2cli auth status                                      # all servers; never prints tokens
+mcp2cli auth logout -s NAME                              # or: auth logout --all
+```
+
+- Tokens and registered clients are stored in `~/.config/mcp2cli/credentials.toml` (0600; override with `$MCP2CLI_CREDENTIALS` or `credentials = "…"` in the config). Normal commands use them automatically and refresh them when expired.
+- **Agent use:** with no terminal attached, mcp2cli will NOT start a browser login on a 401; it exits 2 and prints the exact `mcp2cli auth login …` command. Ask the user to run it (on a headless box add `--device` and relay the printed URL and code), then retry. `--no-login` forces this behaviour in a terminal too.
+- An explicit `Authorization` header (`--header` or in config) overrides OAuth entirely.
+- Optional per-server overrides in `servers.toml`: `oauth = { client_id = "…", client_secret = "${VAR}", scopes = ["read"], auth_server = "https://auth.example.com", redirect_port = 8123 }`. Use `client_id` only when the server has no dynamic registration.
 
 ## Discover
 
@@ -106,9 +122,10 @@ Stdio servers' own stderr is passed through.
 
 - **`no server given`**: pass `--stdio`, `--http`, or `-s`.
 - **Unknown / missing arguments**: run `describe TOOL`; check required fields and types.
-- **HTTP 401/403**: add `--header 'Authorization: Bearer …'` or a `$(…)` / `${VAR}` header in config.
+- **HTTP 401**: run `mcp2cli auth login …` (see OAuth above), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **403**: the token lacks access or scopes; log in again with the right `scopes`.
+- **`does not support Dynamic Client Registration`**: register a client with the provider and set `oauth = { client_id = "…" }` for that server.
 - **Initialize / spawn failed**: check the stdio command is on `PATH`; look at the server's stderr.
 - **`$(…)` failed or timed out**: run the command yourself; confirm it prints only the token to stdout.
 - **Invalid jq filter**: exit 2; quote the filter so the shell does not eat it.
 - **Binary results / images**: text mode summarises them; use `--json` or `-o toon` for the data.
-- Each invocation starts a **fresh session**. There is no OAuth flow and no legacy HTTP+SSE transport.
+- Each invocation starts a **fresh session**. There is no legacy HTTP+SSE transport.

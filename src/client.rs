@@ -10,6 +10,21 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// The server answered HTTP 401. Carries the `WWW-Authenticate` challenge so callers can start OAuth.
+#[derive(Debug, Clone)]
+pub struct AuthRequired {
+    pub www_authenticate: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for AuthRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AuthRequired {}
+
 pub struct Client {
     transport: Transport,
     next_id: u64,
@@ -136,7 +151,7 @@ impl Client {
                     stdout,
                 })
             }
-            Target::Http { url, headers } => {
+            Target::Http { url, headers, .. } => {
                 let mut map = HeaderMap::new();
                 for (k, v) in headers {
                     map.insert(
@@ -348,11 +363,23 @@ impl Http {
         if status.is_success() {
             return Ok(resp);
         }
+        let www_authenticate = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let body = resp.text().await.unwrap_or_default();
         let body: String = body.chars().take(500).collect();
         match status.as_u16() {
-            401 | 403 => bail!(
-                "HTTP {status}: authentication required or denied (try --header 'Authorization: Bearer …'). {body}"
+            401 => Err(AuthRequired {
+                www_authenticate,
+                message: format!(
+                    "HTTP {status}: authentication required (run `mcp2cli auth login`, or pass --header 'Authorization: Bearer …'). {body}"
+                ),
+            }
+            .into()),
+            403 => bail!(
+                "HTTP {status}: access denied (check your credentials and scopes). {body}"
             ),
             _ => bail!("HTTP {status}: {body}"),
         }
