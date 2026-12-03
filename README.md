@@ -125,13 +125,18 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/docs"]
 
 [servers.remote]
 http = "https://example.com/mcp"
-headers = { Authorization = "Bearer ${EXAMPLE_TOKEN}" }
+headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
 ```
 
 * Each server needs exactly one of `stdio` (a command line), `command` (+ `args`), or `http`.
 * `${VAR}` references in commands, args, env values, URLs and headers are expanded from your environment
   (an unset variable is an error, so secrets stay out of the file).
-* `--header` / `--env` on the command line are added on top of the config.
+* `$(command)` in those same fields is run with `sh -c` when you connect (not when you run `mcp2cli servers`).
+  Trailing newlines are stripped from the output, the same way a shell would. The command may run for up to 30
+  seconds; if it fails or times out, mcp2cli exits with code 2 and prints the command's stderr.
+  Write `\$(` for a literal `$(`.
+* `--header` / `--env` on the command line are not substituted this way (your shell already did that) and are
+  added on top of the config.
 
 ```sh
 mcp2cli servers

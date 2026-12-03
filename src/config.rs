@@ -3,7 +3,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// How long a `$(...)` substitution in the config may run.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, Default)]
 pub struct Config {
@@ -60,28 +66,210 @@ pub fn parse(text: &str) -> Result<Config> {
     Ok(toml::from_str(text)?)
 }
 
-/// Expand `${VAR}` references using the process environment. Unknown variables are an error.
+/// Expand `${VAR}` and `$(command)` in a config value.
+///
+/// * `${VAR}` is taken from the process environment; an unset variable is an error.
+/// * `$(command)` is run with `sh -c` (timeout [`COMMAND_TIMEOUT`]); trailing newlines are stripped.
+/// * `\$` produces a literal `$`, so `\$(...)` is not executed.
+///
+/// Command-line `--header` / `--env` values are not passed through this function.
 pub fn expand_env(input: &str) -> Result<String> {
-    expand_with(input, |k| std::env::var(k).ok())
+    expand(input, |k| std::env::var(k).ok(), COMMAND_TIMEOUT)
 }
 
-fn expand_with(input: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+fn expand(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    timeout: Duration,
+) -> Result<String> {
     let mut out = String::new();
     let mut rest = input;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let end = after
-            .find('}')
-            .ok_or_else(|| anyhow!("unterminated ${{ in '{input}'"))?;
-        let name = &after[..end];
-        let val =
-            lookup(name).ok_or_else(|| anyhow!("environment variable '{name}' is not set"))?;
-        out.push_str(&val);
-        rest = &after[end + 1..];
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('\\') {
+            if let Some(after_dollar) = after.strip_prefix('$') {
+                out.push('$');
+                rest = after_dollar;
+                continue;
+            }
+            if let Some(after_bs) = after.strip_prefix('\\') {
+                out.push('\\');
+                rest = after_bs;
+                continue;
+            }
+            out.push('\\');
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("${") {
+            let end = after
+                .find('}')
+                .ok_or_else(|| anyhow!("unterminated ${{ in '{input}'"))?;
+            let name = &after[..end];
+            let val =
+                lookup(name).ok_or_else(|| anyhow!("environment variable '{name}' is not set"))?;
+            out.push_str(&val);
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("$(") {
+            let (cmd, leftover) = split_command(after, input)?;
+            out.push_str(&run_command(cmd, timeout)?);
+            rest = leftover;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
     }
-    out.push_str(rest);
     Ok(out)
+}
+
+/// Given the text after `$(`, return the command and the remaining input after the matching `)`.
+fn split_command<'a>(after_open: &'a str, full: &str) -> Result<(&'a str, &'a str)> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote.is_some() {
+            if escape {
+                escape = false;
+            } else if c == b'\\' && quote == Some(b'"') {
+                escape = true;
+            } else if Some(c) == quote {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((&after_open[..i], &after_open[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bail!("unterminated $( in '{full}'")
+}
+
+fn spawn_sh(cmd: &str) -> Result<std::process::Child> {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Own process group so a timeout can kill the command and its children.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .with_context(|| format!("failed to start `sh -c` for $({cmd})"))
+}
+
+fn kill_command(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_command(cmd: &str, timeout: Duration) -> Result<String> {
+    let mut child = spawn_sh(cmd)?;
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).ok();
+        buf
+    });
+    let stderr_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf).ok();
+        buf
+    });
+
+    let status = wait_with_timeout(&mut child, timeout)?;
+    // Kill before joining the pipe readers; otherwise a timed-out command
+    // would hold those threads (and us) until it finally exits.
+    if status.is_none() {
+        kill_command(&mut child);
+    }
+    let stdout = stdout_h.join().unwrap_or_default();
+    let stderr = stderr_h.join().unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let stderr_text = stderr_text.trim();
+
+    let Some(status) = status else {
+        let secs = timeout.as_secs_f64();
+        let dur = if secs >= 1.0 && secs.fract() == 0.0 {
+            format!("{secs:.0}s")
+        } else {
+            format!("{secs}s")
+        };
+        let mut msg = format!("command $({cmd}) timed out after {dur}");
+        if !stderr_text.is_empty() {
+            msg.push_str(": ");
+            msg.push_str(stderr_text);
+        }
+        bail!("{msg}");
+    };
+
+    if !status.success() {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        let mut msg = format!("command $({cmd}) exited with status {code}");
+        if !stderr_text.is_empty() {
+            msg.push_str(": ");
+            msg.push_str(stderr_text);
+        }
+        bail!("{msg}");
+    }
+
+    let mut out =
+        String::from_utf8(stdout).context("command substitution produced non-UTF-8 output")?;
+    while out.ends_with('\n') || out.ends_with('\r') {
+        out.pop();
+    }
+    Ok(out)
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(now)));
+    }
 }
 
 impl ServerEntry {
@@ -110,11 +298,16 @@ impl ServerEntry {
                 env: self.env_pairs()?,
             }),
             (None, None, Some(url)) => Ok(Target::Http {
-                url: expand_env(url)?,
+                url: expand_env(url).context("http")?,
                 headers: self
                     .headers
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), expand_env(v)?)))
+                    .map(|(k, v)| {
+                        Ok((
+                            k.clone(),
+                            expand_env(v).with_context(|| format!("header '{k}'"))?,
+                        ))
+                    })
                     .collect::<Result<_>>()?,
             }),
             _ => bail!("a server needs exactly one of `stdio`, `command` or `http`"),
@@ -124,7 +317,12 @@ impl ServerEntry {
     fn env_pairs(&self) -> Result<Vec<(String, String)>> {
         self.env
             .iter()
-            .map(|(k, v)| Ok((k.clone(), expand_env(v)?)))
+            .map(|(k, v)| {
+                Ok((
+                    k.clone(),
+                    expand_env(v).with_context(|| format!("env '{k}'"))?,
+                ))
+            })
             .collect()
     }
 }
@@ -143,7 +341,7 @@ pub fn stdio_target(cmd: &str, env: Vec<(String, String)>) -> Result<Target> {
     })
 }
 
-/// Parse `K:V` / `K=V` header and env pairs.
+/// Parse `K:V` / `K=V` header and env pairs from the command line (no `$(...)` substitution).
 pub fn parse_header(s: &str) -> Result<(String, String)> {
     let (k, v) = s
         .split_once(':')
@@ -180,6 +378,14 @@ http = "https://x"
 stdio = "foo"
 "#;
 
+    fn no_vars(_: &str) -> Option<String> {
+        None
+    }
+
+    fn expand_env_only(input: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String> {
+        expand(input, lookup, COMMAND_TIMEOUT)
+    }
+
     #[test]
     fn parses_servers() {
         let cfg = parse(SAMPLE).unwrap();
@@ -205,10 +411,10 @@ stdio = "foo"
     #[test]
     fn expands_env_vars() {
         let look = |k: &str| (k == "X").then(|| "val".to_string());
-        assert_eq!(expand_with("a-${X}-b", look).unwrap(), "a-val-b");
-        assert_eq!(expand_with("plain", look).unwrap(), "plain");
-        assert!(expand_with("${NOPE}", look).is_err());
-        assert!(expand_with("${open", look).is_err());
+        assert_eq!(expand_env_only("a-${X}-b", look).unwrap(), "a-val-b");
+        assert_eq!(expand_env_only("plain", look).unwrap(), "plain");
+        assert!(expand_env_only("${NOPE}", look).is_err());
+        assert!(expand_env_only("${open", look).is_err());
     }
 
     #[test]
@@ -227,6 +433,14 @@ stdio = "foo"
         assert!(parse_header("nocolon").is_err());
         assert_eq!(parse_env("A=b=c").unwrap(), ("A".into(), "b=c".into()));
         assert!(parse_env("nope").is_err());
+        // CLI --header values are not expanded (the user's shell already did that).
+        assert_eq!(
+            parse_header("Authorization: Bearer $(gcloud auth print-access-token)").unwrap(),
+            (
+                "Authorization".into(),
+                "Bearer $(gcloud auth print-access-token)".into()
+            )
+        );
     }
 
     #[test]
@@ -239,5 +453,125 @@ stdio = "foo"
             t => panic!("unexpected {t:?}"),
         }
         assert!(stdio_target("  ", vec![]).is_err());
+    }
+
+    #[test]
+    fn substitutes_commands_and_trims_newlines() {
+        assert_eq!(
+            expand("Bearer $(printf tok)", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "Bearer tok"
+        );
+        assert_eq!(
+            expand("$(printf 'hello\n\n')", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "hello"
+        );
+        // Trailing spaces are kept (only newlines are stripped), like POSIX $(...).
+        assert_eq!(
+            expand("$(printf 'hello ')", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "hello "
+        );
+        // Nested $(...) is handed to the shell as a whole.
+        assert_eq!(
+            expand("$(printf 'x%s' $(printf y))", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "xy"
+        );
+    }
+
+    #[test]
+    fn mixes_env_and_command_substitution() {
+        let look = |k: &str| (k == "WHO").then(|| "ada".to_string());
+        assert_eq!(
+            expand("hi ${WHO} $(printf there)", look, COMMAND_TIMEOUT).unwrap(),
+            "hi ada there"
+        );
+        // ${VAR} values are not re-scanned, so a value containing $(...) is left literal.
+        let look = |k: &str| (k == "X").then(|| "$(printf nope)".to_string());
+        assert_eq!(
+            expand("pre-${X}-post", look, COMMAND_TIMEOUT).unwrap(),
+            "pre-$(printf nope)-post"
+        );
+    }
+
+    #[test]
+    fn dollar_escape_is_literal() {
+        assert_eq!(
+            expand(r"token=\$(printf hi)", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "token=$(printf hi)"
+        );
+        assert_eq!(
+            expand(r"\${HOME} and $(printf ok)", no_vars, COMMAND_TIMEOUT).unwrap(),
+            "${HOME} and ok"
+        );
+        assert_eq!(expand(r"a\\b", no_vars, COMMAND_TIMEOUT).unwrap(), r"a\b");
+    }
+
+    #[test]
+    fn command_failure_includes_stderr() {
+        let err = expand("$(printf 'boom-msg' >&2; exit 7)", no_vars, COMMAND_TIMEOUT).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exited with status 7"), "{msg}");
+        assert!(msg.contains("boom-msg"), "{msg}");
+    }
+
+    #[test]
+    fn command_timeout_is_an_error() {
+        let err = expand("$(sleep 10)", no_vars, Duration::from_millis(200)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains("sleep 10"), "{msg}");
+    }
+
+    #[test]
+    fn unterminated_command_is_an_error() {
+        let err = expand("Bearer $(printf hi", no_vars, COMMAND_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("unterminated $("));
+    }
+
+    #[test]
+    fn config_headers_env_and_url_run_substitution() {
+        let cfg = parse(
+            r#"
+[servers.remote]
+http = "https://example.com/$(printf mcp)"
+headers = { Authorization = "Bearer $(printf tok)" }
+env = { UNUSED = "1" }
+
+[servers.local]
+command = "printf"
+args = ["ok"]
+env = { TOKEN = "$(printf secret)" }
+"#,
+        )
+        .unwrap();
+        match cfg.servers["remote"].to_target().unwrap() {
+            Target::Http { url, headers } => {
+                assert_eq!(url, "https://example.com/mcp");
+                assert_eq!(headers, [("Authorization".into(), "Bearer tok".into())]);
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+        match cfg.servers["local"].to_target().unwrap() {
+            Target::Stdio { env, .. } => {
+                assert_eq!(env, [("TOKEN".into(), "secret".into())]);
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+    }
+
+    #[test]
+    fn config_header_command_failure_is_contextual() {
+        let cfg = parse(
+            r#"
+[servers.remote]
+http = "https://example.com/mcp"
+headers = { Authorization = "Bearer $(printf 'nope' >&2; exit 1)" }
+"#,
+        )
+        .unwrap();
+        let err = cfg.servers["remote"].to_target().unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("header 'Authorization'"), "{msg}");
+        assert!(msg.contains("nope"), "{msg}");
+        assert!(msg.contains("exited with status 1"), "{msg}");
     }
 }
