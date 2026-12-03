@@ -1042,3 +1042,225 @@ fn credentials_path_can_come_from_the_config_file() {
     assert!(custom.exists());
     assert!(!m.creds().exists());
 }
+
+#[test]
+fn two_profiles_hold_independent_tokens() {
+    let m = start();
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url, "--profile", "work"]));
+    let def_at = m.rec(&m.mcp_url)["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let work_key = format!("work::{}", m.mcp_url);
+    let work_at = m.rec(&work_key)["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(def_at, work_at);
+
+    let o = m.run(&["auth", "status", "--json"]);
+    ok(&o);
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    let rows = v.as_array().unwrap_or_else(|| panic!("{}", out(&o)));
+    assert_eq!(rows.len(), 2);
+    let profiles: Vec<&str> = rows
+        .iter()
+        .map(|x| x["profile"].as_str().unwrap())
+        .collect();
+    assert!(
+        profiles.contains(&"default") && profiles.contains(&"work"),
+        "{profiles:?}"
+    );
+    assert!(!out(&o).contains(&def_at) && !out(&o).contains(&work_at));
+
+    let o = m.run(&["auth", "status", "--http", &m.mcp_url, "--json"]);
+    ok(&o);
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2, "{}", out(&o));
+
+    let o = m.run(&[
+        "auth",
+        "status",
+        "--http",
+        &m.mcp_url,
+        "--profile",
+        "work",
+        "--json",
+    ]);
+    ok(&o);
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["profile"], "work");
+    assert_eq!(v["authenticated"], true);
+    let text = out(&m.run(&["auth", "status", "--http", &m.mcp_url, "--profile", "work"]));
+    assert!(
+        text.contains("profile: work") && text.contains("logged in"),
+        "{text}"
+    );
+
+    // each profile presents its own token
+    ok(&m.run_env(
+        &["--http", &m.mcp_url, "tools"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    ));
+    m.st(|s| {
+        assert_eq!(
+            s.mcp_auth_seen.last().unwrap().as_deref(),
+            Some(format!("Bearer {def_at}").as_str())
+        );
+    });
+    ok(&m.run_env(
+        &["--http", &m.mcp_url, "--profile", "work", "tools"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    ));
+    m.st(|s| {
+        assert_eq!(
+            s.mcp_auth_seen.last().unwrap().as_deref(),
+            Some(format!("Bearer {work_at}").as_str())
+        );
+    });
+    // --account and $MCP2CLI_PROFILE are the same switch
+    ok(&m.run_env(
+        &["--http", &m.mcp_url, "--account", "work", "tools"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    ));
+    ok(&m.run_env(
+        &["--http", &m.mcp_url, "tools"],
+        &[("MCP2CLI_INTERACTIVE", "0"), ("MCP2CLI_PROFILE", "work")],
+    ));
+    m.st(|s| {
+        assert_eq!(
+            s.mcp_auth_seen.last().unwrap().as_deref(),
+            Some(format!("Bearer {work_at}").as_str())
+        );
+    });
+
+    let o = m.run(&["auth", "logout", "--http", &m.mcp_url, "--profile", "work"]);
+    ok(&o);
+    assert!(err(&o).contains("profile work"), "{}", err(&o));
+    assert!(m.creds_toml()["servers"].get(&work_key).is_none());
+    assert!(m.rec(&m.mcp_url).get("access_token").is_some());
+
+    // leftover default profile still works
+    ok(&m.run_env(
+        &["--http", &m.mcp_url, "tools"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    ));
+}
+
+#[test]
+fn per_server_default_profile_and_overrides() {
+    let m = start();
+    m.write_cfg(&format!(
+        r#"
+[servers.remote]
+http = "{mcp}"
+profile = "work"
+oauth = {{ scopes = ["mcp:read"] }}
+
+[servers.remote.profiles.work]
+headers = {{ X-Account = "work" }}
+
+[servers.remote.profiles.home]
+oauth = {{ scopes = ["mcp:write"] }}
+"#,
+        mcp = m.mcp_url
+    ));
+    ok(&m.run(&["auth", "login", "-s", "remote"]));
+    let work_key = format!("work::{}", m.mcp_url);
+    assert!(m.rec(&work_key).get("access_token").is_some());
+    assert!(
+        m.creds_toml()["servers"].get(&m.mcp_url).is_none(),
+        "default profile must not be written when the server defaults to work"
+    );
+
+    ok(&m.run(&["auth", "login", "-s", "remote", "--profile", "home"]));
+    assert!(
+        m.rec(&format!("home::{}", m.mcp_url))
+            .get("access_token")
+            .is_some()
+    );
+
+    m.st(|s| {
+        assert_eq!(s.authorizes[0]["scope"], "mcp:read");
+        assert_eq!(s.authorizes[1]["scope"], "mcp:write");
+        assert_eq!(s.authorizes.len(), 2);
+    });
+
+    // -s remote without --profile uses the work token
+    let work_at = m.rec(&work_key)["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(&m.run_env(&["-s", "remote", "tools"], &[("MCP2CLI_INTERACTIVE", "0")]));
+    m.st(|s| {
+        assert_eq!(
+            s.mcp_auth_seen.last().unwrap().as_deref(),
+            Some(format!("Bearer {work_at}").as_str())
+        );
+    });
+}
+
+#[test]
+fn non_interactive_flag_aliases_no_login_and_hint_includes_profile() {
+    let m = start();
+    let o = m.run(&[
+        "--non-interactive",
+        "--http",
+        &m.mcp_url,
+        "--profile",
+        "work",
+        "tools",
+    ]);
+    assert!(!o.status.success());
+    assert_eq!(o.status.code(), Some(2));
+    let e = err(&o);
+    assert!(e.contains("401") && e.contains("authentication"), "{e}");
+    assert!(
+        e.contains("auth login --http") && e.contains("--profile work"),
+        "{e}"
+    );
+    m.st(|s| assert!(s.authorizes.is_empty() && s.registrations.is_empty()));
+
+    let o = m.run(&["--no-login", "--http", &m.mcp_url, "tools"]);
+    assert!(!o.status.success());
+    assert_eq!(o.status.code(), Some(2));
+    let e = err(&o);
+    assert!(e.contains("auth login --http"), "{e}");
+    assert!(!e.contains("--profile"), "{e}");
+}
+
+#[test]
+fn config_interactive_false_blocks_on_demand_login() {
+    let m = start();
+    m.write_cfg(&format!(
+        "interactive = false\n[servers.remote]\nhttp = \"{}\"\n",
+        m.mcp_url
+    ));
+    // $MCP2CLI_INTERACTIVE would override the config; leave it unset so config + no TTY apply.
+    let o = m
+        .command(&["-s", "remote", "tools"])
+        .env_remove("MCP2CLI_INTERACTIVE")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(o.status.code(), Some(2));
+    let e = err(&o);
+    assert!(
+        e.contains("401") && e.contains("auth login -s remote"),
+        "{e}"
+    );
+    m.st(|s| assert!(s.authorizes.is_empty()));
+
+    // explicit auth login still works (it is always an interactive command)
+    ok(&m
+        .command(&["auth", "login", "-s", "remote"])
+        .env_remove("MCP2CLI_INTERACTIVE")
+        .output()
+        .unwrap());
+    ok(&m
+        .command(&["-s", "remote", "tools"])
+        .env_remove("MCP2CLI_INTERACTIVE")
+        .output()
+        .unwrap());
+}

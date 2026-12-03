@@ -25,7 +25,7 @@ mcp2cli --http https://example.com/mcp --header "Authorization: Bearer $TOKEN" t
 mcp2cli -s everything call echo --arg message=hi
 ```
 
-Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60), `--config FILE` or `$MCP2CLI_CONFIG`, `--no-login` (never start an OAuth login).
+Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60), `--config FILE` or `$MCP2CLI_CONFIG`, `--profile/--account NAME` or `$MCP2CLI_PROFILE` (OAuth account), `--non-interactive` (alias `--no-login`).
 
 ## OAuth (HTTP servers)
 
@@ -33,13 +33,16 @@ For servers that answer HTTP 401 with an OAuth challenge, mcp2cli handles the wh
 
 ```sh
 mcp2cli auth login --http https://mcp.example.com/mcp   # or: auth login -s NAME   (opens a browser)
+mcp2cli auth login -s NAME --profile work                # second account on the same server
 mcp2cli auth login -s NAME --device                      # headless: prints a URL + code, then polls
-mcp2cli auth status                                      # all servers; never prints tokens
-mcp2cli auth logout -s NAME                              # or: auth logout --all
+mcp2cli auth status                                      # all servers and profiles; never prints tokens
+mcp2cli auth logout -s NAME [--profile work]             # or: auth logout --all
 ```
 
-- Tokens and registered clients are stored in `~/.config/mcp2cli/credentials.toml` (0600; override with `$MCP2CLI_CREDENTIALS` or `credentials = "…"` in the config). Normal commands use them automatically and refresh them when expired.
-- **Agent use:** with no terminal attached, mcp2cli will NOT start a browser login on a 401; it exits 2 and prints the exact `mcp2cli auth login …` command. Ask the user to run it (on a headless box add `--device` and relay the printed URL and code), then retry. `--no-login` forces this behaviour in a terminal too.
+- Tokens and registered clients are stored in `~/.config/mcp2cli/credentials.toml` (0600; override with `$MCP2CLI_CREDENTIALS` or `credentials = "…"` in the config), keyed by URL (`default` profile) or `profile::URL`. Normal commands use them automatically and refresh them when expired.
+- **Profiles / multi-account:** `--profile` / `--account` / `$MCP2CLI_PROFILE` select which stored tokens to use. A server may set `profile = "work"` as its default, and `[servers.NAME.profiles.work]` may override `oauth` and `headers`.
+- **Interactive vs non-interactive:** on-demand login is interactive by default when a terminal is attached. In non-interactive mode mcp2cli never opens a browser or prompts; it exits 2 and prints the exact `mcp2cli auth login …` command (including `--profile`). Non-interactive applies when any of these is set: `--non-interactive` / `--no-login`, `$MCP2CLI_INTERACTIVE=0`, `interactive = false` in the config, or no terminal (typical for agents). `$MCP2CLI_INTERACTIVE=1` forces interactive. `auth login` itself always runs the sign-in flow.
+- **Agent use:** assume non-interactive. On a 401, ask the user to run the printed `mcp2cli auth login …` command (on a headless box add `--device` and relay the printed URL and code), then retry.
 - An explicit `Authorization` header (`--header` or in config) overrides OAuth entirely.
 - Optional per-server overrides in `servers.toml`: `oauth = { client_id = "…", client_secret = "${VAR}", scopes = ["read"], auth_server = "https://auth.example.com", redirect_port = 8123 }`. Use `client_id` only when the server has no dynamic registration.
 
@@ -122,7 +125,7 @@ Stdio servers' own stderr is passed through.
 
 - **`no server given`**: pass `--stdio`, `--http`, or `-s`.
 - **Unknown / missing arguments**: run `describe TOOL`; check required fields and types.
-- **HTTP 401**: run `mcp2cli auth login …` (see OAuth above), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **403**: the token lacks access or scopes; log in again with the right `scopes`.
+- **HTTP 401**: run the printed `mcp2cli auth login …` command (it includes `--profile` when needed), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **403**: the token lacks access or scopes; log in again with the right `scopes`.
 - **`does not support Dynamic Client Registration`**: register a client with the provider and set `oauth = { client_id = "…" }` for that server.
 - **Initialize / spawn failed**: check the stdio command is on `PATH`; look at the server's stderr.
 - **`$(…)` failed or timed out**: run the command yourself; confirm it prints only the token to stdout.

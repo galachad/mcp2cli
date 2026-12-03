@@ -32,12 +32,24 @@ const EXPIRY_SKEW_SECS: u64 = 30;
 
 /// Everything needed to find, use and update the credentials of one MCP server.
 pub struct Ctx {
-    /// The MCP endpoint URL as the user gave it (also the credentials key).
+    /// The MCP endpoint URL as the user gave it.
     pub server_url: String,
+    /// Credential profile (tokens for the same URL are stored separately per profile).
+    pub profile: String,
     pub oauth: OAuthEntry,
     pub store_path: PathBuf,
     /// Use the device authorization grant instead of the browser redirect.
     pub device: bool,
+}
+
+impl Ctx {
+    fn key_profile(&self) -> &str {
+        if self.profile.is_empty() {
+            crate::creds::DEFAULT_PROFILE
+        } else {
+            &self.profile
+        }
+    }
 }
 
 /// An error response from the authorization server (RFC 6749 §5.2).
@@ -985,7 +997,7 @@ pub async fn login(ctx: &Ctx, challenge: Option<Challenge>) -> Result<String> {
     }
 
     let mut store = Store::load(&ctx.store_path)?;
-    let existing = store.get(&ctx.server_url).cloned();
+    let existing = store.get_for(ctx.key_profile(), &ctx.server_url).cloned();
     let flow_name = if ctx.device { "device" } else { "code" };
     let reusable = existing.as_ref().filter(|c| {
         c.client_registered
@@ -1047,7 +1059,7 @@ pub async fn login(ctx: &Ctx, challenge: Option<Challenge>) -> Result<String> {
         None => device_flow(&input).await?,
     };
 
-    let rec = store.entry(&ctx.server_url);
+    let rec = store.entry_for(ctx.key_profile(), &ctx.server_url);
     rec.issuer = Some(meta.issuer.clone());
     rec.token_endpoint = Some(meta.token_endpoint.clone());
     rec.token_auth_method = Some(method.clone());
@@ -1067,7 +1079,15 @@ pub async fn login(ctx: &Ctx, challenge: Option<Challenge>) -> Result<String> {
     rec.expires_at = tokens.expires_in.map(|e| now_secs() + e);
     rec.scope = tokens.scope.clone().or(scope);
     store.save()?;
-    eprintln!("Logged in to {}.", ctx.server_url);
+    if crate::creds::is_default_profile(ctx.key_profile()) {
+        eprintln!("Logged in to {}.", ctx.server_url);
+    } else {
+        eprintln!(
+            "Logged in to {} (profile {}).",
+            ctx.server_url,
+            ctx.key_profile()
+        );
+    }
     Ok(tokens.access_token)
 }
 
@@ -1077,7 +1097,7 @@ pub async fn login(ctx: &Ctx, challenge: Option<Challenge>) -> Result<String> {
 /// `force_refresh` refreshes even if the stored token looks valid (e.g. after a 401).
 pub async fn token_for(ctx: &Ctx, force_refresh: bool) -> Result<Option<String>> {
     let mut store = Store::load(&ctx.store_path)?;
-    let Some(rec) = store.get(&ctx.server_url).cloned() else {
+    let Some(rec) = store.get_for(ctx.key_profile(), &ctx.server_url).cloned() else {
         return Ok(None);
     };
     if let Some(at) = &rec.access_token {
@@ -1123,7 +1143,7 @@ pub async fn token_for(ctx: &Ctx, force_refresh: bool) -> Result<Option<String>>
     match post_form(&http, &endpoint, params, &client, &method).await {
         Ok(v) => {
             let t = parse_token_response(&v)?;
-            let entry = store.entry(&ctx.server_url);
+            let entry = store.entry_for(ctx.key_profile(), &ctx.server_url);
             entry.access_token = Some(t.access_token.clone());
             // Servers may rotate refresh tokens; keep the old one if none is returned.
             entry.refresh_token = t.refresh_token.or(Some(refresh));
@@ -1136,7 +1156,9 @@ pub async fn token_for(ctx: &Ctx, force_refresh: bool) -> Result<Option<String>>
         }
         Err(e) if e.downcast_ref::<OAuthError>().is_some() => {
             // The refresh token is no longer valid: forget the tokens, keep the client.
-            store.entry(&ctx.server_url).clear_tokens();
+            store
+                .entry_for(ctx.key_profile(), &ctx.server_url)
+                .clear_tokens();
             store.save()?;
             Ok(None)
         }
@@ -1145,10 +1167,16 @@ pub async fn token_for(ctx: &Ctx, force_refresh: bool) -> Result<Option<String>>
 }
 
 /// Machine-readable status of the stored credentials for one server.
-pub fn status_value(store: &Store, server_url: &str, now: u64) -> Value {
-    let Some(rec) = store.get(server_url) else {
+pub fn status_value(store: &Store, profile: &str, server_url: &str, now: u64) -> Value {
+    let profile = if profile.is_empty() {
+        crate::creds::DEFAULT_PROFILE
+    } else {
+        profile
+    };
+    let Some(rec) = store.get_for(profile, server_url) else {
         return json!({
             "server": server_url,
+            "profile": profile,
             "authenticated": false,
             "credentials_file": store.path().display().to_string(),
         });
@@ -1156,6 +1184,7 @@ pub fn status_value(store: &Store, server_url: &str, now: u64) -> Value {
     let expired = rec.access_token.is_some() && is_expired(rec.expires_at, now);
     json!({
         "server": server_url,
+        "profile": profile,
         "authenticated": rec.access_token.is_some() && !expired,
         "has_access_token": rec.access_token.is_some(),
         "has_refresh_token": rec.refresh_token.is_some(),
@@ -1174,6 +1203,9 @@ pub fn status_value(store: &Store, server_url: &str, now: u64) -> Value {
 pub fn render_status(v: &Value) -> String {
     let s = |k: &str| v.get(k).and_then(Value::as_str);
     let mut out = format!("{}\n", s("server").unwrap_or("?"));
+    if let Some(p) = s("profile") {
+        out.push_str(&format!("  profile: {p}\n"));
+    }
     let state = if v.get("authenticated") == Some(&Value::Bool(true)) {
         "logged in"
     } else if v.get("has_refresh_token") == Some(&Value::Bool(true)) {
@@ -1479,9 +1511,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mcp2cli-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Store::load(&dir.join("c.toml")).unwrap();
-        let none = status_value(&s, "https://x/mcp", 1000);
+        let none = status_value(&s, "default", "https://x/mcp", 1000);
         assert_eq!(none["authenticated"], false);
+        assert_eq!(none["profile"], "default");
         assert!(render_status(&none).contains("not logged in"));
+        assert!(render_status(&none).contains("profile: default"));
         {
             let e = s.entry("https://x/mcp");
             e.access_token = Some("secret-at".into());
@@ -1490,7 +1524,7 @@ mod tests {
             e.issuer = Some("https://auth".into());
             e.client_id = Some("cid".into());
         }
-        let v = status_value(&s, "https://x/mcp", 1000);
+        let v = status_value(&s, "default", "https://x/mcp", 1000);
         assert_eq!(v["authenticated"], true);
         let text = render_status(&v);
         assert!(
@@ -1499,7 +1533,7 @@ mod tests {
         );
         assert!(!text.contains("secret-at") && !text.contains("secret-rt"));
         assert!(!v.to_string().contains("secret-"));
-        let v = status_value(&s, "https://x/mcp", 1000 + 8000);
+        let v = status_value(&s, "default", "https://x/mcp", 1000 + 8000);
         assert_eq!(v["expired"], true);
         assert!(render_status(&v).contains("will refresh automatically"));
     }

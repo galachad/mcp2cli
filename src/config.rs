@@ -18,6 +18,9 @@ pub struct Config {
     /// Where OAuth tokens and registered clients are stored
     /// (default: `credentials.toml` next to the config file, or `$MCP2CLI_CREDENTIALS`).
     pub credentials: Option<String>,
+    /// When `false`, never start an on-demand OAuth login (overridden by
+    /// `--non-interactive` / `$MCP2CLI_INTERACTIVE`). Default: follow the terminal.
+    pub interactive: Option<bool>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
 }
@@ -39,6 +42,38 @@ pub struct OAuthEntry {
     pub redirect_port: Option<u16>,
 }
 
+impl OAuthEntry {
+    /// Overlay `over` on `self`: set fields in `over` win, empty `scopes` means "keep".
+    pub fn merged_with(&self, over: &OAuthEntry) -> OAuthEntry {
+        OAuthEntry {
+            client_id: over.client_id.clone().or_else(|| self.client_id.clone()),
+            client_secret: over
+                .client_secret
+                .clone()
+                .or_else(|| self.client_secret.clone()),
+            scopes: if over.scopes.is_empty() {
+                self.scopes.clone()
+            } else {
+                over.scopes.clone()
+            },
+            auth_server: over
+                .auth_server
+                .clone()
+                .or_else(|| self.auth_server.clone()),
+            redirect_port: over.redirect_port.or(self.redirect_port),
+        }
+    }
+}
+
+/// Per-profile overrides of a server's `oauth` and `headers`.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileEntry {
+    pub oauth: Option<OAuthEntry>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ServerEntry {
     /// Full command line for a stdio server, e.g. "npx -y some-server".
@@ -57,6 +92,13 @@ pub struct ServerEntry {
     pub output: Option<String>,
     /// OAuth overrides (HTTP servers only).
     pub oauth: Option<OAuthEntry>,
+    /// Default credential profile when `--profile` / `$MCP2CLI_PROFILE` are unset.
+    pub profile: Option<String>,
+    /// Per-profile OAuth and header overrides (`[servers.name.profiles.work]`).
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileEntry>,
+    /// When `false`, never start an on-demand OAuth login for this server.
+    pub interactive: Option<bool>,
 }
 
 /// How to reach a server, fully resolved.
@@ -71,6 +113,10 @@ pub enum Target {
         url: String,
         headers: Vec<(String, String)>,
         oauth: OAuthEntry,
+        /// Credential profile used to look up / store OAuth tokens.
+        profile: String,
+        /// Server- or file-level `interactive` setting, if any.
+        interactive: Option<bool>,
     },
 }
 
@@ -79,6 +125,31 @@ pub fn has_authorization(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+}
+
+/// Decide whether on-demand OAuth login is allowed.
+///
+/// Precedence: `--non-interactive` / `--no-login`, then `$MCP2CLI_INTERACTIVE`,
+/// then config `interactive`, then whether a terminal is attached (the default
+/// is interactive when stdin and stderr are terminals).
+pub fn resolve_interactive(
+    non_interactive: bool,
+    env: Option<&str>,
+    config: Option<bool>,
+    tty: bool,
+) -> bool {
+    if non_interactive {
+        return false;
+    }
+    match env.map(str::trim) {
+        Some("1" | "true" | "yes") => return true,
+        Some("0" | "false" | "no") => return false,
+        _ => {}
+    }
+    if let Some(v) = config {
+        return v;
+    }
+    tty
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -307,9 +378,21 @@ fn wait_with_timeout(
 }
 
 impl ServerEntry {
+    #[allow(dead_code)]
     pub fn to_target(&self) -> Result<Target> {
-        if self.oauth.is_some() && self.http.is_none() {
-            bail!("`oauth` is only valid for `http` servers");
+        self.to_target_for(crate::creds::DEFAULT_PROFILE, None)
+    }
+
+    /// Resolve this server, applying `[profiles.<profile>]` overlays and the given
+    /// file-level `interactive` default (server-level `interactive` wins).
+    pub fn to_target_for(&self, profile: &str, file_interactive: Option<bool>) -> Result<Target> {
+        if self.http.is_none() {
+            if self.oauth.is_some() {
+                bail!("`oauth` is only valid for `http` servers");
+            }
+            if self.profile.is_some() || !self.profiles.is_empty() {
+                bail!("`profile` / `profiles` are only valid for `http` servers");
+            }
         }
         match (&self.stdio, &self.command, &self.http) {
             (Some(cmd), None, None) => {
@@ -334,20 +417,32 @@ impl ServerEntry {
                     .collect::<Result<_>>()?,
                 env: self.env_pairs()?,
             }),
-            (None, None, Some(url)) => Ok(Target::Http {
-                url: expand_env(url).context("http")?,
-                headers: self
-                    .headers
-                    .iter()
-                    .map(|(k, v)| {
-                        Ok((
-                            k.clone(),
-                            expand_env(v).with_context(|| format!("header '{k}'"))?,
-                        ))
-                    })
-                    .collect::<Result<_>>()?,
-                oauth: self.oauth.clone().unwrap_or_default(),
-            }),
+            (None, None, Some(url)) => {
+                let overlay = self.profiles.get(profile);
+                let mut header_map = self.headers.clone();
+                if let Some(p) = overlay {
+                    header_map.extend(p.headers.clone());
+                }
+                let mut oauth = self.oauth.clone().unwrap_or_default();
+                if let Some(over) = overlay.and_then(|p| p.oauth.as_ref()) {
+                    oauth = oauth.merged_with(over);
+                }
+                Ok(Target::Http {
+                    url: expand_env(url).context("http")?,
+                    headers: header_map
+                        .iter()
+                        .map(|(k, v)| {
+                            Ok((
+                                k.clone(),
+                                expand_env(v).with_context(|| format!("header '{k}'"))?,
+                            ))
+                        })
+                        .collect::<Result<_>>()?,
+                    oauth,
+                    profile: profile.to_string(),
+                    interactive: self.interactive.or(file_interactive),
+                })
+            }
             _ => bail!("a server needs exactly one of `stdio`, `command` or `http`"),
         }
     }
@@ -658,5 +753,98 @@ oauth = { client_id = "x" }
         assert!(has_authorization(&h("authorization")));
         assert!(!has_authorization(&h("X-Authorization")));
         assert!(!has_authorization(&[]));
+    }
+
+    #[test]
+    fn profile_overlays_and_interactive_parse() {
+        let cfg = parse(
+            r#"
+interactive = false
+
+[servers.remote]
+http = "https://example.com/mcp"
+profile = "work"
+headers = { X-Base = "1", X-Over = "base" }
+oauth = { scopes = ["read"], client_id = "base" }
+
+[servers.remote.profiles.work]
+oauth = { client_id = "work-app", client_secret = "${SECRET}" }
+headers = { X-Over = "work", X-Work = "yes" }
+
+[servers.remote.profiles.home]
+oauth = { scopes = ["home-scope"] }
+
+[servers.plain]
+http = "https://example.com/mcp"
+interactive = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.interactive, Some(false));
+        assert_eq!(cfg.servers["remote"].profile.as_deref(), Some("work"));
+        match cfg.servers["remote"]
+            .to_target_for("work", cfg.interactive)
+            .unwrap()
+        {
+            Target::Http {
+                oauth,
+                headers,
+                profile,
+                interactive,
+                ..
+            } => {
+                assert_eq!(profile, "work");
+                assert_eq!(interactive, Some(false));
+                assert_eq!(oauth.client_id.as_deref(), Some("work-app"));
+                assert_eq!(oauth.client_secret.as_deref(), Some("${SECRET}"));
+                assert_eq!(oauth.scopes, ["read"]); // kept from the base when unset
+                let h: std::collections::BTreeMap<_, _> = headers.into_iter().collect();
+                assert_eq!(h["X-Base"], "1");
+                assert_eq!(h["X-Over"], "work");
+                assert_eq!(h["X-Work"], "yes");
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+        match cfg.servers["remote"]
+            .to_target_for("home", cfg.interactive)
+            .unwrap()
+        {
+            Target::Http { oauth, .. } => {
+                assert_eq!(oauth.client_id.as_deref(), Some("base"));
+                assert_eq!(oauth.scopes, ["home-scope"]);
+            }
+            t => panic!("unexpected {t:?}"),
+        }
+        match cfg.servers["plain"]
+            .to_target_for("default", cfg.interactive)
+            .unwrap()
+        {
+            Target::Http { interactive, .. } => assert_eq!(interactive, Some(true)),
+            t => panic!("unexpected {t:?}"),
+        }
+        assert!(
+            parse("[servers.x]\nstdio = \"foo\"\n[servers.x.profiles.work]\noauth = { client_id = \"x\" }")
+                .unwrap()
+                .servers["x"]
+                .to_target()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn interactive_resolution_precedence() {
+        // flag wins
+        assert!(!resolve_interactive(true, Some("1"), Some(true), true));
+        // env wins over config and tty
+        assert!(resolve_interactive(false, Some("yes"), Some(false), false));
+        assert!(!resolve_interactive(false, Some("0"), Some(true), true));
+        // config wins over tty
+        assert!(!resolve_interactive(false, None, Some(false), true));
+        assert!(resolve_interactive(false, None, Some(true), false));
+        // default: follow the terminal
+        assert!(resolve_interactive(false, None, None, true));
+        assert!(!resolve_interactive(false, None, None, false));
+        assert!(resolve_interactive(false, Some(""), None, true));
+        assert!(resolve_interactive(false, Some("TRUE"), None, true)); // unknown: fall through
     }
 }

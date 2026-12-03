@@ -102,7 +102,8 @@ Other global options (valid before or after the subcommand):
 | `-o, --output text|json|toon` | Output format (default `text`; can also be set in the config file) |
 | `--json` | Shorthand for `--output json` |
 | `--jq '<filter>'` | Apply a [jq](https://jqlang.github.io/jq/) expression to the JSON value before rendering (built-in; no `jq` binary needed) |
-| `--no-login` | Never start an OAuth login automatically; fail on HTTP 401 instead |
+| `--profile, --account <name>` | Credential profile (separate OAuth tokens for the same server URL). Also `$MCP2CLI_PROFILE` |
+| `--non-interactive, --no-login` | Never start an OAuth login automatically; fail on HTTP 401 instead |
 | `--timeout <secs>` | Per-request timeout (default 60) |
 
 ### Subcommands
@@ -118,9 +119,9 @@ Other global options (valid before or after the subcommand):
 | `prompt <name> [--arg k=v]...` | Render a prompt |
 | `info` | Server name, version, negotiated protocol version and capabilities |
 | `servers` | List servers from the config file (doesn't connect) |
-| `auth login [--device]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
-| `auth status` | Show stored sign-in state (never prints tokens) |
-| `auth logout [--all]` | Forget stored tokens and the registered client |
+| `auth login [--device] [--profile NAME]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
+| `auth status [--profile NAME]` | Show stored sign-in state, including profiles (never prints tokens) |
+| `auth logout [--profile NAME] [--all]` | Forget stored tokens and the registered client |
 
 ### Calling tools
 
@@ -254,14 +255,29 @@ itself (`client_name` = `mcp2cli`) and never borrows another application's clien
 ```sh
 mcp2cli auth login --http https://mcp.example.com/mcp   # opens your browser
 mcp2cli --http https://mcp.example.com/mcp tools        # uses the stored token, refreshes it when needed
+mcp2cli auth login -s remote --profile work             # second account on the same server
+mcp2cli -s remote --profile work tools
 mcp2cli auth status                                     # who am I signed in to? (no secrets shown)
 mcp2cli auth logout --http https://mcp.example.com/mcp
+mcp2cli auth logout --profile work                      # just that profile, on every server
 mcp2cli auth login -s remote --device                   # headless machine: enter a code on another device
 ```
 
-You usually do not even need `auth login`: when a command gets HTTP 401 and you are at an interactive terminal,
-mcp2cli starts the login itself and then retries. Pass `--no-login` (or run without a terminal) to get the error
-instead, together with the exact `auth login` command to run.
+### Interactive and non-interactive login
+
+On-demand login is **interactive by default** when stdin and stderr are a terminal: if a command gets HTTP 401,
+mcp2cli starts the login itself and then retries. You usually do not need to run `auth login` first.
+
+In **non-interactive** mode mcp2cli never opens a browser or prompts. It exits with code 2 and prints the exact
+`auth login` command to run (including `--profile` when one is in use). A mode is non-interactive when any of these apply:
+
+* `--non-interactive` or its alias `--no-login`
+* `$MCP2CLI_INTERACTIVE=0` (use `=1` to force interactive, for example in a script that can open a browser)
+* `interactive = false` in `servers.toml` (or on a single server)
+* no terminal is attached (typical for agent / CI invocations)
+
+`mcp2cli auth login` is always an explicit sign-in: it still opens a browser (or prints a device code) even when
+the config says `interactive = false`.
 
 How it works:
 
@@ -307,16 +323,42 @@ oauth = { client_id = "abc123", client_secret = "${EXAMPLE_CLIENT_SECRET}", scop
 | `redirect_port` | Fixed loopback port for the redirect URI (default: random). Use it when your pre-registered client needs an exact redirect URI such as `http://127.0.0.1:8123/callback` |
 
 A top-level `credentials = "/path/to/credentials.toml"` in `servers.toml` moves the credentials file.
+A top-level `interactive = false` turns off on-demand login for every server (see [above](#interactive-and-non-interactive-login)).
+
+### Multiple accounts (profiles)
+
+The same server URL can hold several OAuth sessions, one per **profile** (an account prefix). Tokens and registered
+clients for the `default` profile are stored under the bare URL, so existing `credentials.toml` files keep working;
+other profiles use the key `profile::URL`.
+
+The profile is chosen in this order: `--profile` / `--account`, then `$MCP2CLI_PROFILE`, then a per-server
+`profile = "..."` default in the config, then `default`.
+
+```toml
+[servers.remote]
+http = "https://example.com/mcp"
+profile = "work"                              # default for this server when --profile is omitted
+
+[servers.remote.profiles.work]
+oauth = { client_id = "work-app", client_secret = "${WORK_SECRET}" }
+
+[servers.remote.profiles.home]
+oauth = { scopes = ["read"] }
+headers = { X-Account = "home" }
+```
+
+`[servers.name.profiles.<profile>]` may override `oauth` (field by field) and `headers`. You can also use
+`--profile` / `$MCP2CLI_PROFILE` with no config entry at all: mcp2cli just stores a separate credential slot.
 
 ### Where tokens are stored
 
 Tokens and registered clients live in `~/.config/mcp2cli/credentials.toml` (next to `servers.toml`; the `credentials`
 config key or `$MCP2CLI_CREDENTIALS` override the path, the environment variable winning). The file is keyed by server
-URL, written atomically with mode `0600`, and kept separate from `servers.toml` so you can share the latter.
+URL (or `profile::URL` for a named profile), written atomically with mode `0600`, and kept separate from `servers.toml` so you can share the latter.
 `mcp2cli auth status` never prints tokens. `auth logout` deletes the entry (tokens and registered client) locally.
 
-Environment variables: `MCP2CLI_CREDENTIALS` (credentials path), `MCP2CLI_BROWSER` / `BROWSER` (browser command; the
-URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login regardless of whether a terminal is attached).
+Environment variables: `MCP2CLI_CREDENTIALS` (credentials path), `MCP2CLI_PROFILE` (default profile), `MCP2CLI_BROWSER` / `BROWSER` (browser command; the
+URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; overrides config `interactive`).
 
 ## Protocol notes
 

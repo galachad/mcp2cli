@@ -1,9 +1,13 @@
-//! Persistent OAuth state (tokens and dynamically registered clients), keyed by server URL.
+//! Persistent OAuth state (tokens and dynamically registered clients).
+//!
+//! Entries are keyed by server URL. A named profile (`--profile` / `--account`)
+//! uses the key `profile::URL`; the default profile is stored under the bare URL
+//! so existing `credentials.toml` files keep working.
 //!
 //! Stored in `credentials.toml`, separate from `servers.toml`, with 0600 permissions on Unix
 //! and atomic (write-temp-then-rename) updates.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -76,6 +80,55 @@ pub fn default_path() -> Option<PathBuf> {
     crate::config::default_path().map(|p| p.with_file_name("credentials.toml"))
 }
 
+/// The profile used when `--profile` / `$MCP2CLI_PROFILE` / a server default are unset.
+pub const DEFAULT_PROFILE: &str = "default";
+
+pub fn is_default_profile(profile: &str) -> bool {
+    profile.is_empty() || profile == DEFAULT_PROFILE
+}
+
+/// Validate a profile name (`letter/digit` then `letter/digit/_-/.`, at most 64 characters).
+pub fn normalize_profile(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("profile name is empty");
+    }
+    if name.len() > 64 {
+        bail!("profile name is longer than 64 characters");
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_alphanumeric() {
+        bail!("profile name '{name}' must start with a letter or digit");
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+        bail!("profile name '{name}' may only contain letters, digits, '_', '-' and '.'");
+    }
+    Ok(name.to_string())
+}
+
+/// Storage key for `(profile, server URL)`. The default profile uses the bare URL.
+pub fn creds_key(profile: &str, url: &str) -> String {
+    if is_default_profile(profile) {
+        url.to_string()
+    } else {
+        format!("{profile}::{url}")
+    }
+}
+
+/// Inverse of [`creds_key`]. Bare URL keys (existing files) are the default profile.
+pub fn parse_creds_key(key: &str) -> (&str, &str) {
+    if let Some((profile, url)) = key.split_once("::") {
+        if !profile.is_empty()
+            && !profile.contains("://")
+            && (url.contains("://") || url.is_empty())
+        {
+            return (profile, url);
+        }
+    }
+    (DEFAULT_PROFILE, key)
+}
+
 impl Store {
     pub fn load(path: &Path) -> Result<Self> {
         let data = match std::fs::read_to_string(path) {
@@ -100,20 +153,28 @@ impl Store {
         &self.path
     }
 
-    pub fn get(&self, key: &str) -> Option<&ServerCreds> {
-        self.data.servers.get(key)
+    pub fn get_for(&self, profile: &str, url: &str) -> Option<&ServerCreds> {
+        self.data.servers.get(&creds_key(profile, url))
     }
 
     pub fn entry(&mut self, key: &str) -> &mut ServerCreds {
         self.data.servers.entry(key.to_string()).or_default()
     }
 
-    pub fn remove(&mut self, key: &str) -> Option<ServerCreds> {
-        self.data.servers.remove(key)
+    pub fn entry_for(&mut self, profile: &str, url: &str) -> &mut ServerCreds {
+        self.entry(&creds_key(profile, url))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.data.servers.keys()
+    pub fn remove_for(&mut self, profile: &str, url: &str) -> Option<ServerCreds> {
+        self.data.servers.remove(&creds_key(profile, url))
+    }
+
+    /// `(profile, url, creds)` for every stored entry, in key order.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, &str, &ServerCreds)> {
+        self.data.servers.iter().map(|(k, v)| {
+            let (p, u) = parse_creds_key(k);
+            (p, u, v)
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -194,7 +255,7 @@ mod tests {
         let dir = tmpdir("rt");
         let path = dir.join("sub/credentials.toml");
         let mut s = Store::load(&path).unwrap();
-        assert!(s.get("https://x/mcp").is_none());
+        assert!(s.get_for("default", "https://x/mcp").is_none());
         {
             let e = s.entry("https://x/mcp");
             e.issuer = Some("https://auth".into());
@@ -205,7 +266,7 @@ mod tests {
         }
         s.save().unwrap();
         let s2 = Store::load(&path).unwrap();
-        let e = s2.get("https://x/mcp").unwrap();
+        let e = s2.get_for("default", "https://x/mcp").unwrap();
         assert_eq!(e.client_id.as_deref(), Some("cid"));
         assert_eq!(e.expires_at, Some(1234));
         assert!(e.client_registered);
@@ -256,6 +317,78 @@ mod tests {
         let path = dir.join("credentials.toml");
         std::fs::write(&path, "servers = 5").unwrap();
         assert!(Store::load(&path).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn creds_keys_are_backward_compatible() {
+        assert_eq!(creds_key("default", "https://x/mcp"), "https://x/mcp");
+        assert_eq!(creds_key("", "https://x/mcp"), "https://x/mcp");
+        assert_eq!(creds_key("work", "https://x/mcp"), "work::https://x/mcp");
+        assert_eq!(
+            parse_creds_key("https://x/mcp"),
+            (DEFAULT_PROFILE, "https://x/mcp")
+        );
+        assert_eq!(
+            parse_creds_key("work::https://x/mcp"),
+            ("work", "https://x/mcp")
+        );
+        // IPv6 URLs contain '::' but must stay in the default profile.
+        let v6 = "https://[::1]:8080/mcp";
+        assert_eq!(parse_creds_key(v6), (DEFAULT_PROFILE, v6));
+        assert_eq!(
+            parse_creds_key("home::https://[::1]/mcp"),
+            ("home", "https://[::1]/mcp")
+        );
+        assert_eq!(normalize_profile("  Work-1.ok_  ").unwrap(), "Work-1.ok_");
+        assert!(normalize_profile("").is_err());
+        assert!(normalize_profile("-lead").is_err());
+        assert!(normalize_profile("has space").is_err());
+        assert!(normalize_profile("bad:name").is_err());
+        assert!(normalize_profile(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn profiles_share_a_file_and_keep_legacy_keys() {
+        let dir = tmpdir("profiles");
+        let path = dir.join("credentials.toml");
+        std::fs::write(
+            &path,
+            "[servers.\"https://x/mcp\"]\naccess_token = \"legacy\"\n",
+        )
+        .unwrap();
+        let mut s = Store::load(&path).unwrap();
+        assert_eq!(
+            s.get_for("default", "https://x/mcp")
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("legacy")
+        );
+        s.entry_for("work", "https://x/mcp").access_token = Some("work-tok".into());
+        s.save().unwrap();
+        let mut s2 = Store::load(&path).unwrap();
+        let entries: Vec<_> = s2
+            .iter_entries()
+            .map(|(p, u, c)| (p.to_string(), u.to_string(), c.access_token.clone()))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "default".into(),
+                    "https://x/mcp".into(),
+                    Some("legacy".into())
+                ),
+                (
+                    "work".into(),
+                    "https://x/mcp".into(),
+                    Some("work-tok".into())
+                ),
+            ]
+        );
+        assert!(s2.remove_for("work", "https://x/mcp").is_some());
+        assert!(s2.get_for("default", "https://x/mcp").is_some());
         std::fs::remove_dir_all(dir).ok();
     }
 }

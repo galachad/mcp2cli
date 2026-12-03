@@ -33,6 +33,7 @@ mcp2cli -s everything call add --arg a=1 --arg b=2\n  \
 mcp2cli -s everything tools --jq '.[].name'\n  \
 mcp2cli -s everything call get-sum --arg a=1 --arg b=2 -o toon\n  \
 mcp2cli auth login --http https://mcp.example.com/mcp   # OAuth sign-in (browser)\n  \
+mcp2cli auth login -s remote --profile work             # second account on the same server\n  \
 mcp2cli auth login -s remote --device                   # headless sign-in\n  \
 mcp2cli auth status"
 )]
@@ -89,9 +90,19 @@ struct ServerOpts {
     #[arg(long, global = true, value_name = "FILTER")]
     jq: Option<String>,
 
+    /// Credential profile / account: separate OAuth tokens for the same server URL
+    #[arg(
+        long,
+        visible_alias = "account",
+        global = true,
+        value_name = "NAME",
+        env = "MCP2CLI_PROFILE"
+    )]
+    profile: Option<String>,
+
     /// Never start an OAuth login automatically; fail on HTTP 401 instead
-    #[arg(long, global = true)]
-    no_login: bool,
+    #[arg(long, global = true, visible_alias = "no-login")]
+    non_interactive: bool,
 
     /// Seconds to wait for each server response
     #[arg(long, global = true, default_value_t = 60, value_name = "SECS")]
@@ -150,7 +161,7 @@ enum AuthCmd {
     Status,
     /// Forget stored tokens and the registered client
     Logout {
-        /// Forget every server in the credentials file
+        /// Forget every stored entry (or, with `--profile`, that profile on every server)
         #[arg(long, conflicts_with_all = ["stdio", "http", "server"])]
         all: bool,
     },
@@ -199,13 +210,17 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
         .iter()
         .map(|h| config::parse_header(h))
         .collect::<Result<Vec<_>>>()?;
+    let cfg = load_config_if_any(opts)?;
     let target = if let Some(cmd) = &opts.stdio {
         config::stdio_target(cmd, env)?
     } else if let Some(url) = &opts.http {
+        let (profile, interactive) = resolve_profile(opts, None, cfg.as_ref())?;
         Target::Http {
             url: url.clone(),
             headers,
             oauth: Default::default(),
+            profile,
+            interactive,
         }
     } else if let Some(name) = &opts.server {
         let path = config_path(opts)?;
@@ -218,8 +233,9 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
                 names.join(", ")
             )
         })?;
+        let (profile, interactive) = resolve_profile(opts, Some(entry), Some(&cfg))?;
         match entry
-            .to_target()
+            .to_target_for(&profile, cfg.interactive)
             .with_context(|| format!("server '{name}'"))?
         {
             Target::Stdio {
@@ -238,12 +254,16 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
                 url,
                 headers: mut base,
                 oauth,
+                profile,
+                interactive: entry_interactive,
             } => {
                 base.extend(headers);
                 Target::Http {
                     url,
                     headers: base,
                     oauth,
+                    profile,
+                    interactive: entry_interactive.or(interactive),
                 }
             }
         }
@@ -330,12 +350,49 @@ fn credentials_path(opts: &ServerOpts) -> Result<PathBuf> {
     creds::default_path().context("cannot determine credentials path; set MCP2CLI_CREDENTIALS")
 }
 
-fn is_interactive() -> bool {
-    match std::env::var("MCP2CLI_INTERACTIVE").ok().as_deref() {
-        Some("1" | "true" | "yes") => true,
-        Some("0" | "false" | "no") => false,
-        _ => std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+fn load_config_if_any(opts: &ServerOpts) -> Result<Option<config::Config>> {
+    let path = opts.config.clone().or_else(config::default_path);
+    match path {
+        Some(p) if p.exists() => Ok(Some(config::load(&p)?)),
+        _ => Ok(None),
     }
+}
+
+/// Profile from `--profile` / `$MCP2CLI_PROFILE`, else the server's default, else `default`.
+fn resolve_profile(
+    opts: &ServerOpts,
+    entry: Option<&config::ServerEntry>,
+    cfg: Option<&config::Config>,
+) -> Result<(String, Option<bool>)> {
+    let profile = match opts
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => creds::normalize_profile(p)?,
+        None => match entry
+            .and_then(|e| e.profile.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => creds::normalize_profile(p)?,
+            None => creds::DEFAULT_PROFILE.to_string(),
+        },
+    };
+    let interactive = entry
+        .and_then(|e| e.interactive)
+        .or_else(|| cfg.and_then(|c| c.interactive));
+    Ok((profile, interactive))
+}
+
+fn want_interactive(opts: &ServerOpts, config: Option<bool>) -> bool {
+    config::resolve_interactive(
+        opts.non_interactive,
+        std::env::var("MCP2CLI_INTERACTIVE").ok().as_deref(),
+        config,
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+    )
 }
 
 fn with_bearer(target: &Target, token: &str) -> Target {
@@ -344,6 +401,8 @@ fn with_bearer(target: &Target, token: &str) -> Target {
             url,
             headers,
             oauth,
+            profile,
+            interactive,
         } => {
             let mut headers = headers.clone();
             headers.push(("Authorization".to_string(), format!("Bearer {token}")));
@@ -351,18 +410,24 @@ fn with_bearer(target: &Target, token: &str) -> Target {
                 url: url.clone(),
                 headers,
                 oauth: oauth.clone(),
+                profile: profile.clone(),
+                interactive: *interactive,
             }
         }
         other => other.clone(),
     }
 }
 
-fn login_hint(opts: &ServerOpts) -> String {
-    match (&opts.server, &opts.http) {
+fn login_hint(opts: &ServerOpts, profile: &str) -> String {
+    let mut cmd = match (&opts.server, &opts.http) {
         (Some(n), _) => format!("mcp2cli auth login -s {n}"),
         (_, Some(u)) => format!("mcp2cli auth login --http {u}"),
         _ => "mcp2cli auth login".to_string(),
+    };
+    if !creds::is_default_profile(profile) {
+        cmd.push_str(&format!(" --profile {profile}"));
     }
+    cmd
 }
 
 /// Connect, using stored OAuth tokens for HTTP servers.
@@ -375,6 +440,8 @@ async fn connect_with_auth(target: &Target, opts: &ServerOpts) -> Result<Client>
         url,
         headers,
         oauth: oauth_cfg,
+        profile,
+        interactive,
     } = target
     else {
         return Client::connect(target, timeout).await;
@@ -384,6 +451,7 @@ async fn connect_with_auth(target: &Target, opts: &ServerOpts) -> Result<Client>
     }
     let ctx = oauth::Ctx {
         server_url: url.clone(),
+        profile: profile.clone(),
         oauth: oauth_cfg.clone(),
         store_path: credentials_path(opts)?,
         device: false,
@@ -410,13 +478,10 @@ async fn connect_with_auth(target: &Target, opts: &ServerOpts) -> Result<Client>
             }
         }
     }
-    if opts.no_login {
-        bail!("{auth}\n  hint: sign in with `{}`", login_hint(opts));
-    }
-    if !is_interactive() {
+    if !want_interactive(opts, *interactive) {
         bail!(
-            "{auth}\n  hint: not an interactive terminal, so no login was started; run `{}` (add --device on a headless machine)",
-            login_hint(opts)
+            "{auth}\n  hint: not interactive, so no login was started; run `{}` (add --device on a headless machine)",
+            login_hint(opts, profile)
         );
     }
     eprintln!("The server requires authentication.");
@@ -435,7 +500,7 @@ async fn cmd_auth(
     let selected = opts.stdio.is_some() || opts.http.is_some() || opts.server.is_some();
     match action {
         AuthCmd::Login { device } => {
-            let (url, headers, oauth_cfg) = http_target(opts)?;
+            let (url, headers, oauth_cfg, profile, _) = http_target(opts)?;
             if config::has_authorization(&headers) {
                 eprintln!(
                     "warning: an explicit Authorization header is set for this server and will override the OAuth token"
@@ -443,6 +508,7 @@ async fn cmd_auth(
             }
             let ctx = oauth::Ctx {
                 server_url: url,
+                profile,
                 oauth: oauth_cfg,
                 store_path,
                 device: *device,
@@ -455,41 +521,103 @@ async fn cmd_auth(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if selected {
-                let (url, _, _) = http_target(opts)?;
-                let v = oauth::status_value(&store, &url, now);
-                emit(format, jq, &v, || oauth::render_status(&v))?;
-            } else {
-                let all: Vec<Value> = store
-                    .keys()
-                    .map(|k| oauth::status_value(&store, k, now))
-                    .collect();
-                emit(format, jq, &Value::Array(all.clone()), || {
-                    if all.is_empty() {
-                        format!("No stored credentials ({}).\n", store_path.display())
-                    } else {
-                        all.iter()
-                            .map(oauth::render_status)
-                            .collect::<Vec<_>>()
-                            .join("\n")
+            let explicit_profile = opts
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(creds::normalize_profile)
+                .transpose()?;
+            let values: Vec<Value> = if selected {
+                let (url, _, _, resolved_profile, _) = http_target(opts)?;
+                if explicit_profile.is_some() {
+                    vec![oauth::status_value(&store, &resolved_profile, &url, now)]
+                } else {
+                    let mut rows: Vec<Value> = store
+                        .iter_entries()
+                        .filter(|(_, u, _)| *u == url)
+                        .map(|(p, u, _)| oauth::status_value(&store, p, u, now))
+                        .collect();
+                    if rows.is_empty() {
+                        rows.push(oauth::status_value(&store, &resolved_profile, &url, now));
                     }
-                })?;
-            }
+                    rows
+                }
+            } else if let Some(profile) = &explicit_profile {
+                let rows: Vec<Value> = store
+                    .iter_entries()
+                    .filter(|(p, _, _)| p == profile)
+                    .map(|(p, u, _)| oauth::status_value(&store, p, u, now))
+                    .collect();
+                if rows.is_empty() {
+                    vec![json!({
+                        "profile": profile,
+                        "authenticated": false,
+                        "credentials_file": store_path.display().to_string(),
+                    })]
+                } else {
+                    rows
+                }
+            } else {
+                store
+                    .iter_entries()
+                    .map(|(p, u, _)| oauth::status_value(&store, p, u, now))
+                    .collect()
+            };
+            // A single selected server with one profile stays an object (backward compatible).
+            let payload = if selected && values.len() == 1 {
+                values[0].clone()
+            } else {
+                Value::Array(values.clone())
+            };
+            emit(format, jq, &payload, || {
+                if values.is_empty() {
+                    format!("No stored credentials ({}).\n", store_path.display())
+                } else {
+                    values
+                        .iter()
+                        .map(oauth::render_status)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })?;
         }
         AuthCmd::Logout { all } => {
             let mut store = creds::Store::load(&store_path)?;
-            let keys: Vec<String> = if *all {
-                store.keys().cloned().collect()
+            let explicit_profile = opts
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(creds::normalize_profile)
+                .transpose()?;
+            let keys: Vec<(String, String)> = if *all {
+                store
+                    .iter_entries()
+                    .filter(|(p, _, _)| explicit_profile.as_deref().is_none_or(|want| *p == want))
+                    .map(|(p, u, _)| (p.to_string(), u.to_string()))
+                    .collect()
+            } else if selected {
+                let (url, _, _, profile, _) = http_target(opts)?;
+                vec![(profile, url)]
+            } else if let Some(profile) = explicit_profile.clone() {
+                store
+                    .iter_entries()
+                    .filter(|(p, _, _)| *p == profile)
+                    .map(|(p, u, _)| (p.to_string(), u.to_string()))
+                    .collect()
             } else {
-                let (url, _, _) = http_target(opts)
-                    .context("choose a server with -s/--http, or use `auth logout --all`")?;
-                vec![url]
+                bail!("choose a server with -s/--http, a --profile, or use `auth logout --all`");
             };
             let mut removed = 0;
-            for k in &keys {
-                if store.remove(k).is_some() {
+            for (profile, url) in &keys {
+                if store.remove_for(profile, url).is_some() {
                     removed += 1;
-                    eprintln!("Logged out of {k}.");
+                    if creds::is_default_profile(profile) {
+                        eprintln!("Logged out of {url}.");
+                    } else {
+                        eprintln!("Logged out of {url} (profile {profile}).");
+                    }
                 }
             }
             if removed > 0 {
@@ -503,7 +631,13 @@ async fn cmd_auth(
 }
 
 /// Resolve the selected server and require it to be an HTTP one.
-type HttpTarget = (String, Vec<(String, String)>, config::OAuthEntry);
+type HttpTarget = (
+    String,
+    Vec<(String, String)>,
+    config::OAuthEntry,
+    String,
+    Option<bool>,
+);
 
 fn http_target(opts: &ServerOpts) -> Result<HttpTarget> {
     if opts.stdio.is_none() && opts.http.is_none() && opts.server.is_none() {
@@ -514,7 +648,9 @@ fn http_target(opts: &ServerOpts) -> Result<HttpTarget> {
             url,
             headers,
             oauth,
-        } => Ok((url, headers, oauth)),
+            profile,
+            interactive,
+        } => Ok((url, headers, oauth, profile, interactive)),
         Target::Stdio { .. } => bail!("OAuth only applies to HTTP servers"),
     }
 }
