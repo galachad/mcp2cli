@@ -65,7 +65,10 @@ fn main() {
                     "echo" => json!({"content": [{"type": "text", "text": args["message"]}]}),
                     "add" => {
                         let sum = args["a"].as_f64().unwrap() + args["b"].as_i64().unwrap() as f64;
-                        json!({"content": [{"type": "text", "text": sum.to_string()}]})
+                        json!({
+                            "content": [{"type": "text", "text": sum.to_string()}],
+                            "structuredContent": {"sum": sum, "a": args["a"], "b": args["b"]}
+                        })
                     }
                     "join" => {
                         let items: Vec<&str> = args["items"]

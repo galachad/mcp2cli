@@ -13,6 +13,8 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, Default)]
 pub struct Config {
+    /// Default output format (`text`, `json`, or `toon`) when `-o` / `--json` are not given.
+    pub output: Option<String>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
 }
@@ -31,6 +33,8 @@ pub struct ServerEntry {
     pub http: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional per-server output format, overriding the top-level `output`.
+    pub output: Option<String>,
 }
 
 /// How to reach a server, fully resolved.

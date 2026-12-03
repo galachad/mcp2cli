@@ -1,7 +1,7 @@
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools
 echo(message: string)
     Echoes back the input string
-get-annotated-message(includeImage?: boolean, messageType: error|success|debug)
+get-annotated-message(messageType: error|success|debug, includeImage?: boolean)
     Demonstrates how annotations can be used to provide metadata about content.
 get-env()
     Returns all environment variables, helpful for debugging MCP server configuration. Values of credential-like names (a KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL, AUTH or COOKIE name segment) are masked as "<redacted>" unless GET_ENV_INCLUDE_SECRETS is set to 1 or true in the server's environment.
@@ -9,7 +9,7 @@ get-header-params(region: string, repeat?: integer)
     Returns its region argument and the Mcp-Param-Region HTTP header it arrived in. Demonstrates x-mcp-header (a 2026-07-28 Streamable HTTP client mirrors the argument into the header) and JSON Schema 2020-12 input and output schemas.
 get-resource-links(count?: number)
     Returns up to ten resource links that reference different types of resources
-get-resource-reference(resourceId?: number, resourceType?: Text|Blob)
+get-resource-reference(resourceType?: Text|Blob, resourceId?: number)
     Returns a resource reference that can be used by MCP clients
 get-structured-content(location: New York|Chicago|Los Angeles)
     Returns structured content along with an output schema for client data validation
@@ -17,7 +17,7 @@ get-sum(a: number, b: number)
     Returns the sum of two numbers
 get-tiny-image()
     Returns a tiny MCP logo image.
-gzip-file-as-resource(data?: string, name?: string, outputType?: resourceLink|resource)
+gzip-file-as-resource(name?: string, data?: string, outputType?: resourceLink|resource)
     Compresses a single file using gzip compression. Depending upon the selected output type, returns either the compressed data as a gzipped resource or a resource link, allowing it to be downloaded in a subsequent request: during the current session for a 2025-era client, or for ten minutes at a minted URI on protocol version 2026-07-28.
 trigger-list-changed(list: tools|prompts|resources)
     Sends a notifications/<list>/list_changed for the tool, prompt or resource list. On protocol version 2026-07-28 it is delivered on each subscriptions/listen stream that asked for that list; a 2025-era client receives it unsolicited.
@@ -104,7 +104,7 @@ demo://resource/collection/item/{itemId}  collection-item [application/json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
-Resource 7: This is a plaintext resource created at 5:30:40 PM
+Resource 7: This is a plaintext resource created at 6:47:35 PM
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
@@ -121,6 +121,58 @@ resource-prompt(resourceType, resourceId)
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompt args-prompt --arg city=Zurich
 [user] What's weather in Zurich?
 [exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools --jq .[].name
+echo
+get-annotated-message
+get-env
+get-header-params
+get-resource-links
+get-resource-reference
+get-structured-content
+get-sum
+get-tiny-image
+gzip-file-as-resource
+trigger-list-changed
+trigger-log-messages
+trigger-long-running-operation
+trigger-resource-update
+toggle-simulated-logging
+toggle-subscriber-updates
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-structured-content --arg location=Chicago --jq .temperature
+36
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --arg a=2 --arg b=40.5 -o toon
+content[1]{type,text}:
+  text,The sum of 2 and 40.5 is 42.5.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools -o toon --jq [.[] | {name}]
+[16]{name}:
+  echo
+  get-annotated-message
+  get-env
+  get-header-params
+  get-resource-links
+  get-resource-reference
+  get-structured-content
+  get-sum
+  get-tiny-image
+  gzip-file-as-resource
+  trigger-list-changed
+  trigger-log-messages
+  trigger-long-running-operation
+  trigger-resource-update
+  toggle-simulated-logging
+  toggle-subscriber-updates
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools --jq [[
+error: invalid jq filter '[[': (Delim("["), ""); (Delim("["), "")
+[exit 2]
 
 $ mcp2cli --http http://127.0.0.1:3187/mcp call echo --arg message=over http
 Echo: over http

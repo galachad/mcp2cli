@@ -52,20 +52,23 @@ Other global options (valid before or after the subcommand):
 | `-H, --header 'Name: value'` | Extra HTTP header, repeatable (e.g. for `Authorization`) |
 | `-e, --env KEY=VALUE` | Extra environment variable for a stdio server, repeatable |
 | `--config <file>` | Config file path (default `~/.config/mcp2cli/servers.toml`, or `$MCP2CLI_CONFIG`) |
+| `-o, --output text|json|toon` | Output format (default `text`; can also be set in the config file) |
+| `--json` | Shorthand for `--output json` |
+| `--jq '<filter>'` | Apply a [jq](https://jqlang.github.io/jq/) expression to the JSON value before rendering (built-in; no `jq` binary needed) |
 | `--timeout <secs>` | Per-request timeout (default 60) |
 
 ### Subcommands
 
 | Command | What it does |
 |---------|--------------|
-| `tools [--json]` | List tools as `name(arg: type, optional?: type)` plus a description; `--json` prints the raw definitions |
-| `describe <tool> [--json]` | Full description and argument list of one tool |
-| `call <tool> [--arg k=v]... [--json-args '{...}'] [--json]` | Call a tool and print its content; `--json` prints the raw result |
-| `resources [--json]` | List resources and resource templates |
-| `read <uri> [--json]` | Read a resource |
-| `prompts [--json]` | List prompts |
-| `prompt <name> [--arg k=v]... [--json]` | Render a prompt |
-| `info` | Server name, version, negotiated protocol version and capabilities (JSON) |
+| `tools` | List tools as `name(arg: type, optional?: type)` plus a description |
+| `describe <tool>` | Full description and argument list of one tool |
+| `call <tool> [--arg k=v]... [--json-args '{...}']` | Call a tool and print its content |
+| `resources` | List resources and resource templates |
+| `read <uri>` | Read a resource |
+| `prompts` | List prompts |
+| `prompt <name> [--arg k=v]...` | Render a prompt |
+| `info` | Server name, version, negotiated protocol version and capabilities |
 | `servers` | List servers from the config file (doesn't connect) |
 
 ### Calling tools
@@ -80,8 +83,16 @@ mcp2cli --http https://example.com/mcp --header "Authorization: Bearer $TOKEN" t
 # Whole argument object as JSON (--arg values override it)
 mcp2cli -s everything call get-sum --json-args '{"a": 1, "b": 2}'
 
-# Raw JSON result (e.g. to pipe into jq)
-mcp2cli -s everything call get-structured-content --arg location=Chicago --json | jq .structuredContent
+# Raw JSON result
+mcp2cli -s everything call get-structured-content --arg location=Chicago --json
+
+# Built-in jq filter (no jq binary needed)
+mcp2cli -s everything tools --jq '.[].name'
+mcp2cli -s everything call get-structured-content --arg location=Chicago --jq .temperature
+
+# TOON output (compact, tabular arrays — useful for LLM prompts)
+mcp2cli -s everything tools -o toon
+mcp2cli -s everything call get-sum --arg a=1 --arg b=2 --jq '{a, b, sum: .}' -o toon
 ```
 
 #### How `--arg key=value` is converted
@@ -102,12 +113,49 @@ The value is converted according to the property's JSON Schema in the tool's `in
 `call` checks that all `required` arguments are present before contacting the tool and tells you
 what's missing. Use `mcp2cli describe <tool>` to see the expected arguments.
 
-### Output and exit codes
+### Output formats and `--jq`
 
-* Text content is printed as is. Images/audio are summarised (use `--json` to get the base64 data);
+`-o/--output` selects how results are printed (`--json` is a shorthand for `-o json`):
+
+| Format | Without `--jq` | With `--jq` |
+|--------|----------------|-------------|
+| `text` (default) | Human-readable tool signatures, text content, etc. | Strings printed raw (like `jq -r`), other values as compact JSON; one result per line |
+| `json` | Pretty-printed JSON (the same payload `--json` has always produced) | Compact JSON, one result per line (NDJSON) |
+| `toon` | [TOON](https://github.com/toon-format/toon) (Token-Oriented Object Notation), including tabular arrays of uniform objects | Each filtered value as TOON; multiple results are separated by a newline (or a blank line if a document is multi-line) |
+
+`--jq` runs a jq expression with a built-in engine ([jaq](https://github.com/01mf02/jaq)); you do not need a `jq` binary. An invalid filter or a runtime error exits with code 2.
+
+The filter is applied to the JSON value of the command:
+
+* `tools` / `prompts`: the array of definitions
+* `describe`: the tool object
+* `resources` / `read` / `prompt` / `info`: the same JSON `--json` would print
+* `call`: `structuredContent` if the tool returned it; otherwise a single text content block parsed as JSON when possible; otherwise the raw `tools/call` result
+
+```sh
+mcp2cli -s everything tools --jq '.[].name'
+# echo
+# get-sum
+# ...
+
+mcp2cli -s everything call get-structured-content --arg location=Chicago --jq .temperature
+# 36
+```
+
+You can set a default format in the config file (CLI `-o` / `--json` still win):
+
+```toml
+output = "toon"
+```
+
+A per-server `output = "json"` in `servers.toml` overrides the top-level default.
+
+### Exit codes
+
+* Text content is printed as is. Images/audio are summarised (use `--json` or `-o toon` to get the structured data);
   embedded resources print their text.
-* If a tool has only `structuredContent`, that is printed as JSON.
-* Exit code `0` on success, `1` if the tool reported `isError`, `2` for CLI, connection or protocol errors.
+* If a tool has only `structuredContent`, that is printed as JSON in text mode.
+* Exit code `0` on success, `1` if the tool reported `isError`, `2` for CLI, connection, protocol or jq-filter errors.
 * The stdio server's own stderr is passed through to your terminal.
 
 ## Config file
@@ -137,6 +185,8 @@ headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
   Write `\$(` for a literal `$(`.
 * `--header` / `--env` on the command line are not substituted this way (your shell already did that) and are
   added on top of the config.
+* Optional `output = "text"|"json"|"toon"` at the top of the file (or on a single server) sets the default
+  format when `-o` / `--json` are not given.
 
 ```sh
 mcp2cli servers

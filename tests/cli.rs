@@ -321,3 +321,172 @@ fn http_transport_with_headers_session_and_sse() {
         err(&o)
     );
 }
+
+#[test]
+fn jq_filters_call_and_lists() {
+    // structuredContent is preferred for --jq on call
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "call",
+        "add",
+        "--arg",
+        "a=1.5",
+        "--arg",
+        "b=2",
+        "--jq",
+        ".sum",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "3.5");
+
+    // a single JSON text content block is parsed
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "call",
+        "echo",
+        "--arg",
+        r#"message={"x": 7}"#,
+        "--jq",
+        ".x",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "7");
+
+    // non-JSON text falls back to the raw result
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "call",
+        "echo",
+        "--arg",
+        "message=hello",
+        "--jq",
+        ".content[0].text",
+    ]);
+    assert_eq!(out(&o).trim(), "hello");
+
+    let o = run(&["--stdio", &stdio_arg(), "tools", "--jq", ".[].name"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "echo\nadd\njoin\nfail");
+
+    // multiple results, JSON is compact NDJSON
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "tools",
+        "--jq",
+        ".[].name",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(out(&o).trim(), "\"echo\"\n\"add\"\n\"join\"\n\"fail\"");
+}
+
+#[test]
+fn toon_output_and_json_alias() {
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "call",
+        "add",
+        "--arg",
+        "a=1",
+        "--arg",
+        "b=2",
+        "--json",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["structuredContent"]["sum"], 3.0);
+
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "-o",
+        "toon",
+        "call",
+        "add",
+        "--arg",
+        "a=1",
+        "--arg",
+        "b=2",
+        "--jq",
+        "{sum, a, b}",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("sum: 3") || s.contains("sum:3"), "{s}");
+    assert!(s.contains("a: 1") || s.contains("a:1"), "{s}");
+
+    let o = run(&[
+        "--stdio",
+        &stdio_arg(),
+        "tools",
+        "-o",
+        "toon",
+        "--jq",
+        "[.[] | {name}]",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    // tabular array of uniform objects
+    assert!(s.contains("[4]{name}:") || s.contains("name:"), "{s}");
+    assert!(s.contains("echo") && s.contains("fail"), "{s}");
+}
+
+#[test]
+fn jq_invalid_filter_exits_2() {
+    let o = run(&["--stdio", &stdio_arg(), "tools", "--jq", "[["]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("invalid jq filter"), "{}", err(&o));
+}
+
+#[test]
+fn config_default_output_toon() {
+    let dir = std::env::temp_dir().join(format!("mcp2cli-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("servers.toml");
+    let cmd = mock_server_path()
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
+    std::fs::write(
+        &cfg,
+        format!("output = \"toon\"\n\n[servers.mock]\ncommand = \"{cmd}\"\n"),
+    )
+    .unwrap();
+    let c = cfg.to_str().unwrap();
+    let o = run(&[
+        "--config",
+        c,
+        "-s",
+        "mock",
+        "call",
+        "echo",
+        "--arg",
+        r#"message={"ok":true}"#,
+        "--jq",
+        ".",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("ok:") && s.contains("true"), "{s}");
+    // CLI --json overrides the config default
+    let o = run(&[
+        "--config",
+        c,
+        "-s",
+        "mock",
+        "--json",
+        "call",
+        "echo",
+        "--arg",
+        "message=hi",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["content"][0]["text"], "hi");
+    std::fs::remove_dir_all(dir).ok();
+}

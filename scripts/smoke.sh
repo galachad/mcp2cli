@@ -26,6 +26,11 @@ run --stdio "$SERVER" resources
 run --stdio "$SERVER" read demo://resource/dynamic/text/7
 run --stdio "$SERVER" prompts
 run --stdio "$SERVER" prompt args-prompt --arg city=Zurich
+run --stdio "$SERVER" tools --jq '.[].name'
+run --stdio "$SERVER" call get-structured-content --arg location=Chicago --jq .temperature
+run --stdio "$SERVER" call get-sum --arg a=2 --arg b=40.5 -o toon
+run --stdio "$SERVER" tools -o toon --jq '[.[] | {name}]'
+run --stdio "$SERVER" tools --jq '[['
 
 # Streamable HTTP: start the same server in HTTP mode on a free port.
 PORT=3187
