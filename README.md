@@ -35,6 +35,53 @@ cd mcp2cli
 cargo build --release      # binary: target/release/mcp2cli
 ```
 
+## Agent skill
+
+Teach coding agents (Claude Code, Codex, Cursor, Gemini CLI, OpenCode, GitHub Copilot, and others) how to use mcp2cli with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/galachad/mcp2cli/main/install.sh | sh
+```
+
+The script auto-detects installed harnesses and, by default, installs a **user-level** skill (`--global`). It never overwrites unrelated files.
+
+```sh
+# Explicit targets (repeatable). --agent all hits every known harness.
+curl -fsSL https://raw.githubusercontent.com/galachad/mcp2cli/main/install.sh | sh -s -- --agent claude --agent cursor
+
+# Project-level (git root, or --dir). Commit the result so the team gets the skill.
+./install.sh --project --agent all
+
+# Also install the mcp2cli binary (skipped if it is already on PATH)
+curl -fsSL https://raw.githubusercontent.com/galachad/mcp2cli/main/install.sh | sh -s -- --with-binary
+
+# Preview or remove
+./install.sh --dry-run --agent all
+./install.sh --uninstall --agent claude
+```
+
+You can also install with the [skills](https://github.com/vercel-labs/skills) CLI, which discovers `skills/mcp2cli/SKILL.md` in this repo:
+
+```sh
+npx skills add galachad/mcp2cli --skill mcp2cli -g -a claude-code -y
+```
+
+### Harness paths
+
+The installer writes `<parent>/mcp2cli/SKILL.md` to each harness's official skill directory:
+
+| `--agent` | Global (default) | Project (`--project`) | Source |
+|-----------|------------------|-----------------------|--------|
+| `claude` | `~/.claude/skills/` | `.claude/skills/` | [Claude Code skills](https://code.claude.com/docs/en/skills) |
+| `codex` | `~/.agents/skills/` | `.agents/skills/` | [Codex / ChatGPT skills](https://learn.chatgpt.com/docs/build-skills) (`~/.codex/skills` is [legacy](https://github.com/openai/codex/issues/14337)) |
+| `cursor` | `~/.cursor/skills/` | `.cursor/skills/` | [Cursor skills](https://cursor.com/docs/skills) (also reads `.agents/skills` and `~/.agents/skills`) |
+| `gemini` | `~/.gemini/skills/` | `.gemini/skills/` | [Gemini CLI skills](https://geminicli.com/docs/cli/creating-skills/) (alias `.agents/skills`) |
+| `opencode` | `~/.config/opencode/skills/` | `.opencode/skills/` | [OpenCode skills](https://opencode.ai/docs/skills) |
+| `copilot` | `~/.copilot/skills/` | `.github/skills/` | [GitHub Copilot agent skills](https://docs.github.com/en/copilot/concepts/customizations/agent-skills) |
+| `agents` | `~/.agents/skills/` | `.agents/skills/` | Shared [Agent Skills](https://agentskills.io) path used by Codex, Cursor, Gemini, Copilot, and OpenCode |
+
+If no harness is detected, the script installs to the shared `agents` path and tells you how to target a harness explicitly. From a git clone the install is a symlink (so `git pull` updates the skill); `curl | sh` copies files. Use `--copy` to force a copy.
+
 ## Usage
 
 Pick a server with exactly one of:
@@ -218,6 +265,8 @@ cargo build --release
 cargo clippy --all-targets -- -D warnings
 cargo test                 # unit tests + end-to-end tests against a mock stdio server and a mock HTTP server
 ./scripts/smoke.sh         # needs node/npx: runs against @modelcontextprotocol/server-everything
+shellcheck -s sh install.sh
+./scripts/test-install.sh  # installs into a throwaway HOME for each harness
 ```
 
 A recorded smoke-test run is in [`docs/smoke-test.txt`](docs/smoke-test.txt).
