@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Smoke test against the reference MCP server (needs node/npx and network access).
+# Usage: scripts/smoke.sh [path/to/mcp2cli]
+set -u
+BIN=${1:-target/release/mcp2cli}
+SERVER='npx -y @modelcontextprotocol/server-everything'
+export NPM_CONFIG_LOGLEVEL=error
+
+run() {
+  echo "\$ mcp2cli $*"
+  "$BIN" "$@" 2>&1 | grep -v '^Starting default'
+  echo "[exit ${PIPESTATUS[0]}]"
+  echo
+}
+
+run --stdio "$SERVER" tools
+run --stdio "$SERVER" describe get-sum
+run --stdio "$SERVER" call echo --arg message="hello world"
+run --stdio "$SERVER" call get-sum --arg a=2 --arg b=40.5
+run --stdio "$SERVER" call get-sum --json-args '{"a": 1, "b": 2}'
+run --stdio "$SERVER" call get-structured-content --arg location=Chicago
+run --stdio "$SERVER" call get-annotated-message --arg messageType=success --arg includeImage=true
+run --stdio "$SERVER" call get-sum --arg a=notanumber --arg b=1
+run --stdio "$SERVER" call get-sum --arg a=1
+run --stdio "$SERVER" resources
+run --stdio "$SERVER" read demo://resource/dynamic/text/7
+run --stdio "$SERVER" prompts
+run --stdio "$SERVER" prompt args-prompt --arg city=Zurich
+
+# Streamable HTTP: start the same server in HTTP mode on a free port.
+PORT=3187
+PORT=$PORT $SERVER streamableHttp >/tmp/mcp2cli-smoke-http.log 2>&1 &
+HTTP_PID=$!
+trap 'kill $HTTP_PID 2>/dev/null; pkill -P $HTTP_PID 2>/dev/null' EXIT
+for _ in $(seq 1 40); do
+  curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break
+  sleep 0.5
+done
+URL="http://127.0.0.1:$PORT/mcp"
+run --http "$URL" call echo --arg message="over http"
+run --http "$URL" call get-sum --arg a=19 --arg b=23

@@ -1,0 +1,26 @@
+[package]
+name = "mcp2cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Turn any MCP (Model Context Protocol) server into a command-line tool"
+license = "MIT"
+repository = "https://github.com/galachad/mcp2cli"
+readme = "README.md"
+keywords = ["mcp", "cli", "model-context-protocol", "json-rpc", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shell-words = "1"
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "time", "fs"] }
+toml = "0.8"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

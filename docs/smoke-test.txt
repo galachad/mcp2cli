@@ -1,0 +1,132 @@
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools
+echo(message: string)
+    Echoes back the input string
+get-annotated-message(includeImage?: boolean, messageType: error|success|debug)
+    Demonstrates how annotations can be used to provide metadata about content.
+get-env()
+    Returns all environment variables, helpful for debugging MCP server configuration. Values of credential-like names (a KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL, AUTH or COOKIE name segment) are masked as "<redacted>" unless GET_ENV_INCLUDE_SECRETS is set to 1 or true in the server's environment.
+get-header-params(region: string, repeat?: integer)
+    Returns its region argument and the Mcp-Param-Region HTTP header it arrived in. Demonstrates x-mcp-header (a 2026-07-28 Streamable HTTP client mirrors the argument into the header) and JSON Schema 2020-12 input and output schemas.
+get-resource-links(count?: number)
+    Returns up to ten resource links that reference different types of resources
+get-resource-reference(resourceId?: number, resourceType?: Text|Blob)
+    Returns a resource reference that can be used by MCP clients
+get-structured-content(location: New York|Chicago|Los Angeles)
+    Returns structured content along with an output schema for client data validation
+get-sum(a: number, b: number)
+    Returns the sum of two numbers
+get-tiny-image()
+    Returns a tiny MCP logo image.
+gzip-file-as-resource(data?: string, name?: string, outputType?: resourceLink|resource)
+    Compresses a single file using gzip compression. Depending upon the selected output type, returns either the compressed data as a gzipped resource or a resource link, allowing it to be downloaded in a subsequent request: during the current session for a 2025-era client, or for ten minutes at a minted URI on protocol version 2026-07-28.
+trigger-list-changed(list: tools|prompts|resources)
+    Sends a notifications/<list>/list_changed for the tool, prompt or resource list. On protocol version 2026-07-28 it is delivered on each subscriptions/listen stream that asked for that list; a 2025-era client receives it unsolicited.
+trigger-log-messages()
+    Sends one log message at each logging level during the call. On protocol version 2026-07-28 only the messages at or above the level the request names in _meta (io.modelcontextprotocol/logLevel) are sent, and none if it names no level; a 2025-era client gets those at or above the level it set with logging/setLevel. Deprecated: logging is deprecated as of protocol version 2026-07-28.
+trigger-long-running-operation(duration?: number, steps?: number)
+    Demonstrates a long running operation with progress updates.
+trigger-resource-update(uri: string)
+    Sends a notifications/resources/updated for a resource URI. On protocol version 2026-07-28 it is delivered on each subscriptions/listen stream whose resourceSubscriptions name the URI; a 2025-era client receives it once it has called resources/subscribe for the URI.
+toggle-simulated-logging()
+    Toggles simulated, random-leveled logging on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes logging/setLevel; use trigger-log-messages with a per-request log level instead.
+toggle-subscriber-updates()
+    Toggles simulated resource subscription updates on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes resources/subscribe; use trigger-resource-update with a subscriptions/listen stream instead.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything describe get-sum
+get-sum
+
+Returns the sum of two numbers
+
+Arguments:
+  --arg a=<number>  (required)
+      First number
+  --arg b=<number>  (required)
+      Second number
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call echo --arg message=hello world
+Echo: hello world
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --arg a=2 --arg b=40.5
+The sum of 2 and 40.5 is 42.5.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --json-args {"a": 1, "b": 2}
+The sum of 1 and 2 is 3.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-structured-content --arg location=Chicago
+{"temperature":36,"conditions":"Light rain / drizzle","humidity":82}
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-annotated-message --arg messageType=success --arg includeImage=true
+Operation completed successfully
+[image: image/png, 1716 base64 chars; use --json to get the data]
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --arg a=notanumber --arg b=1
+error: invalid arguments for 'get-sum' (see `mcp2cli describe get-sum`): argument 'a': cannot convert 'notanumber' to number
+[exit 2]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --arg a=1
+error: invalid arguments for 'get-sum' (see `mcp2cli describe get-sum`): missing required argument(s): b
+[exit 2]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything resources
+demo://resource/static/document/architecture.md  architecture.md [text/markdown]
+    Static document file exposed from /docs: architecture.md
+demo://resource/static/document/extension.md  extension.md [text/markdown]
+    Static document file exposed from /docs: extension.md
+demo://resource/static/document/features.md  features.md [text/markdown]
+    Static document file exposed from /docs: features.md
+demo://resource/static/document/how-it-works.md  how-it-works.md [text/markdown]
+    Static document file exposed from /docs: how-it-works.md
+demo://resource/static/document/instructions.md  instructions.md [text/markdown]
+    Static document file exposed from /docs: instructions.md
+demo://resource/static/document/startup.md  startup.md [text/markdown]
+    Static document file exposed from /docs: startup.md
+demo://resource/static/document/structure.md  structure.md [text/markdown]
+    Static document file exposed from /docs: structure.md
+demo://resource/collection/summer-specials  summer-specials [application/json]
+    A resource collection: one read returns every item in the catalog as a separate content, each under its own demo://resource/collection/item/{itemId} URI.
+
+Templates:
+demo://resource/dynamic/text/{resourceId}  Dynamic Text Resource [text/plain]
+    Plaintext dynamic resource fabricated from the {resourceId} variable, which must be an integer.
+demo://resource/dynamic/blob/{resourceId}  Dynamic Blob Resource [application/octet-stream]
+    Binary (base64) dynamic resource fabricated from the {resourceId} variable, which must be an integer.
+demo://resource/collection/by-category/{category}  collection-by-category [application/json]
+    A resource collection filtered by the {category} variable (accessories, footwear, skincare): one read returns each item in that category as a separate content, under its own URI.
+demo://resource/collection/item/{itemId}  collection-item [application/json]
+    One item of the resource collections, selected by the {itemId} variable (1 to 5). The collections return their items under these URIs.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
+Resource 7: This is a plaintext resource created at 5:30:40 PM
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
+simple-prompt()
+    A prompt with no arguments
+args-prompt(city, state?)
+    A prompt with two arguments, one required and one optional
+completable-prompt(department, name)
+    First argument choice narrows values for second argument.
+resource-prompt(resourceType, resourceId)
+    A prompt that includes an embedded resource reference
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompt args-prompt --arg city=Zurich
+[user] What's weather in Zurich?
+[exit 0]
+
+$ mcp2cli --http http://127.0.0.1:3187/mcp call echo --arg message=over http
+Echo: over http
+[exit 0]
+
+$ mcp2cli --http http://127.0.0.1:3187/mcp call get-sum --arg a=19 --arg b=23
+The sum of 19 and 23 is 42.
+[exit 0]
+
