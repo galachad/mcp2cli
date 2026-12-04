@@ -165,12 +165,28 @@ assert_missing "did not plant SKILL.md over foreign dir" "$HOME4/.claude/skills/
 
 echo "=== --with-binary --dry-run (no cargo install) ==="
 # If mcp2cli is already on this box PATH, dry-run will say "already on PATH" — also fine.
-out=$(HOME="$HOME" "$INSTALL" --agent agents --global --dry-run --with-binary)
+# Hide any real mcp2cli so we exercise the prebuilt + cargo-fallback dry-run path.
+out=$(HOME="$HOME" PATH="/usr/bin:/bin" "$INSTALL" --agent agents --global --dry-run --with-binary)
 if printf '%s\n' "$out" | grep -Eq 'cargo install --git|already on PATH'; then
   pass=$((pass + 1))
-  printf 'ok with-binary dry-run\n'
+  printf 'ok with-binary dry-run fallback message\n'
 else
   printf 'FAIL: --with-binary dry-run output:\n%s\n' "$out" >&2
+  fail=$((fail + 1))
+fi
+if printf '%s\n' "$out" | grep -Eq 'would download prebuilt mcp2cli \([^)]+\) from .*releases'; then
+  pass=$((pass + 1))
+  printf 'ok with-binary dry-run prebuilt target\n'
+else
+  printf 'FAIL: dry-run did not mention a prebuilt download:\n%s\n' "$out" >&2
+  fail=$((fail + 1))
+fi
+# On this Linux host the prebuilt target should be the static musl archive.
+if printf '%s\n' "$out" | grep -q 'x86_64-unknown-linux-musl'; then
+  pass=$((pass + 1))
+  printf 'ok with-binary dry-run linux musl target\n'
+else
+  printf 'FAIL: expected x86_64-unknown-linux-musl in:\n%s\n' "$out" >&2
   fail=$((fail + 1))
 fi
 

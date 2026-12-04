@@ -6,6 +6,7 @@ rust-version = "1.85"
 description = "Turn any MCP (Model Context Protocol) server into a command-line tool"
 license = "MIT"
 repository = "https://github.com/galachad/mcp2cli"
+homepage = "https://github.com/galachad/mcp2cli"
 readme = "README.md"
 keywords = ["mcp", "cli", "model-context-protocol", "json-rpc", "llm"]
 categories = ["command-line-utilities", "development-tools"]

@@ -21,13 +21,56 @@ The sum of 2 and 40.5 is 42.5.
 
 ## Install
 
+### Download prebuilt binaries
+
+Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches archives for Linux (gnu and static musl, x86_64 and ARM64), macOS (Intel, Apple Silicon, and a universal binary), and Windows (x86_64 and ARM64). Every archive contains the `mcp2cli` binary, `README.md` and `LICENSE`. Checksums are in `SHA256SUMS` and in each archive's `.sha256` sidecar.
+
+**Linux (x86_64, statically linked musl):**
+
+```sh
+VER=0.1.0
+curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
+  | tar -xz
+sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
+mcp2cli --version
+```
+
+For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown-linux-gnu` archives are dynamically linked against glibc if you prefer those.
+
+**macOS (universal, Intel + Apple Silicon):**
+
+```sh
+VER=0.1.0
+curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
+  | tar -xz
+sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
+```
+
+Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) are also attached.
+
+**Windows (x86_64, PowerShell):**
+
+```powershell
+$ver = "0.1.0"
+$zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
+Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
+Expand-Archive $zip -DestinationPath .
+# Then copy mcp2cli-$ver-x86_64-pc-windows-msvc\mcp2cli.exe onto your PATH
+```
+
+ARM64 Windows uses `aarch64-pc-windows-msvc` in the filename.
+
+`install.sh --with-binary` downloads the matching prebuilt asset (Linux musl, macOS universal, or Windows) into `~/.local/bin`, and falls back to `cargo install` if no asset matches. Pin a version with `MCP2CLI_VERSION` and the install directory with `MCP2CLI_BIN_DIR`.
+
+### Build from source
+
 Requires Rust 1.85 or newer.
 
 ```sh
 cargo install --git https://github.com/galachad/mcp2cli
 ```
 
-Or build from source:
+Or:
 
 ```sh
 git clone https://github.com/galachad/mcp2cli

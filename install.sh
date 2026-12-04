@@ -29,12 +29,17 @@ Usage: install.sh [options]
   --project        Project-level install (git root if inside a repo, else cwd).
   --dir DIR        Project directory (implies --project).
   --copy           Copy files instead of creating a symlink.
-  --with-binary    Also install the mcp2cli binary via
-                   `cargo install --git https://github.com/galachad/mcp2cli`
-                   (skipped if mcp2cli is already on PATH).
+  --with-binary    Also install the mcp2cli binary. Prefers a prebuilt
+                   GitHub Release asset for this OS/arch (Linux musl,
+                   macOS universal, Windows), then falls back to
+                   `cargo install --git https://github.com/galachad/mcp2cli`.
+                   Skipped if mcp2cli is already on PATH.
+                   Override the install dir with MCP2CLI_BIN_DIR
+                   (default: ~/.local/bin); pin a version with MCP2CLI_VERSION.
   --uninstall      Remove this skill from the selected targets (does not
-                   remove other skills). With --with-binary, also runs
-                   `cargo uninstall mcp2cli`.
+                   remove other skills). With --with-binary, also removes
+                   a binary previously installed into MCP2CLI_BIN_DIR
+                   and runs `cargo uninstall mcp2cli` if cargo is on PATH.
   --dry-run        Print actions without changing anything.
   -h, --help       Show this help.
 
@@ -327,8 +332,12 @@ cleanup() {
   if [ -n "${TMP_SKILL:-}" ] && [ -d "${TMP_SKILL:-}" ]; then
     rm -rf "$TMP_SKILL"
   fi
+  if [ -n "${TMP_BIN:-}" ] && [ -d "${TMP_BIN:-}" ]; then
+    rm -rf "$TMP_BIN"
+  fi
 }
 TMP_SKILL=""
+TMP_BIN=""
 trap cleanup EXIT
 
 SRC=""
@@ -459,22 +468,198 @@ install_one() {
 
 # --- binary ------------------------------------------------------------------
 
+bin_dir() {
+  if [ -n "${MCP2CLI_BIN_DIR:-}" ]; then
+    printf '%s\n' "$MCP2CLI_BIN_DIR"
+  else
+    printf '%s\n' "$HOME/.local/bin"
+  fi
+}
+
+# Release target token for this machine (Linux: static musl; macOS: universal).
+release_target() {
+  _os=$(uname -s)
+  _arch=$(uname -m)
+  case "$_arch" in
+    x86_64|amd64) _arch=x86_64 ;;
+    aarch64|arm64) _arch=aarch64 ;;
+    *) return 1 ;;
+  esac
+  case "$_os" in
+    Linux)
+      printf '%s\n' "${_arch}-unknown-linux-musl"
+      ;;
+    Darwin)
+      printf '%s\n' "universal-apple-darwin"
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      printf '%s\n' "${_arch}-pc-windows-msvc"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+latest_release_tag() {
+  if [ -n "${MCP2CLI_VERSION:-}" ]; then
+    _v=$MCP2CLI_VERSION
+    case "$_v" in
+      v*) printf '%s\n' "$_v" ;;
+      *) printf 'v%s\n' "$_v" ;;
+    esac
+    return 0
+  fi
+  have_cmd curl || return 1
+  _url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$REPO_URL/releases/latest") || return 1
+  _tag=${_url##*/}
+  case "$_tag" in
+    v*) printf '%s\n' "$_tag" ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_sha256() {
+  _file=$1
+  _dir=$(dirname -- "$_file")
+  _base=$(basename -- "$_file")
+  if have_cmd sha256sum; then
+    (cd "$_dir" && sha256sum -c "${_base}.sha256")
+  elif have_cmd shasum; then
+    (cd "$_dir" && shasum -a 256 -c "${_base}.sha256")
+  else
+    log "warning: no sha256sum/shasum; skipping checksum verification of $_base"
+    return 0
+  fi
+}
+
+install_prebuilt() {
+  _target=$1
+  _dest=$2
+  have_cmd curl || return 1
+  _tag=$(latest_release_tag) || return 1
+  _ver=${_tag#v}
+  case "$_target" in
+    *windows*) _asset="mcp2cli-${_ver}-${_target}.zip" ;;
+    *)         _asset="mcp2cli-${_ver}-${_target}.tar.gz" ;;
+  esac
+  _base="$REPO_URL/releases/download/${_tag}"
+  if ! TMP_BIN=$(mktemp -d 2>/dev/null); then
+    TMP_BIN="${TMPDIR:-/tmp}/mcp2cli-bin.$$"
+    mkdir -p "$TMP_BIN"
+  fi
+  log "Downloading $_asset ..."
+  if ! curl -fsSL -o "$TMP_BIN/$_asset" "$_base/$_asset"; then
+    return 1
+  fi
+  if curl -fsSL -o "$TMP_BIN/${_asset}.sha256" "$_base/${_asset}.sha256"; then
+    if ! verify_sha256 "$TMP_BIN/$_asset"; then
+      err "checksum mismatch for $_asset"
+      return 1
+    fi
+  else
+    log "warning: no checksum file for $_asset; skipping verification"
+  fi
+  case "$_asset" in
+    *.zip)
+      if have_cmd unzip; then
+        unzip -q "$TMP_BIN/$_asset" -d "$TMP_BIN"
+      else
+        PYTHON=python3
+        command -v python3 >/dev/null 2>&1 || PYTHON=python
+        command -v "$PYTHON" >/dev/null 2>&1 || return 1
+        "$PYTHON" - "$TMP_BIN/$_asset" "$TMP_BIN" <<'PY'
+import sys, zipfile
+zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
+PY
+      fi
+      ;;
+    *)
+      have_cmd tar || return 1
+      tar -xzf "$TMP_BIN/$_asset" -C "$TMP_BIN"
+      ;;
+  esac
+  _bin=""
+  for _cand in \
+    "$TMP_BIN/mcp2cli-${_ver}-${_target}/mcp2cli" \
+    "$TMP_BIN/mcp2cli-${_ver}-${_target}/mcp2cli.exe"
+  do
+    if [ -f "$_cand" ]; then
+      _bin=$_cand
+      break
+    fi
+  done
+  if [ -z "$_bin" ]; then
+    err "archive $_asset did not contain the mcp2cli binary"
+    return 1
+  fi
+  case "$_bin" in
+    *.exe) _installed="$_dest/mcp2cli.exe" ;;
+    *)     _installed="$_dest/mcp2cli" ;;
+  esac
+  mkdir -p "$_dest"
+  cp "$_bin" "$_installed"
+  chmod +x "$_installed" 2>/dev/null || true
+  log "installed $(pretty "$_installed") ($_tag, $_target)"
+  case ":$PATH:" in
+    *":$_dest:"*) ;;
+    *)
+      log "Tip: add $(pretty "$_dest") to PATH, e.g. export PATH=\"\$HOME/.local/bin:\$PATH\""
+      ;;
+  esac
+  return 0
+}
+
 install_binary() {
+  _dest=$(bin_dir)
+  if [ "$opt_uninstall" -eq 1 ]; then
+    _removed=0
+    for _f in "$_dest/mcp2cli" "$_dest/mcp2cli.exe"; do
+      if [ -f "$_f" ]; then
+        run rm -f "$_f"
+        log "removed $(pretty "$_f")"
+        _removed=1
+      fi
+    done
+    if have_cmd cargo; then
+      run cargo uninstall mcp2cli
+      log "ran cargo uninstall mcp2cli"
+    elif [ "$_removed" -eq 0 ]; then
+      log "skip binary uninstall: no binary in $(pretty "$_dest") and cargo not on PATH"
+    fi
+    return 0
+  fi
   if have_cmd mcp2cli; then
     log "mcp2cli already on PATH: $(mcp2cli --version 2>/dev/null || printf 'mcp2cli')"
     return 0
   fi
-  if [ "$opt_uninstall" -eq 1 ]; then
-    if have_cmd cargo; then
-      run cargo uninstall mcp2cli
-      log "ran cargo uninstall mcp2cli"
-    else
-      log "skip binary uninstall: cargo not on PATH"
+
+  _target=""
+  if _target=$(release_target); then
+    :
+  else
+    _target=""
+  fi
+
+  if [ "$opt_dry" -eq 1 ]; then
+    if [ -n "$_target" ]; then
+      log "dry-run: would download prebuilt mcp2cli ($_target) from $REPO_URL/releases into $(pretty "$_dest")"
     fi
+    log "dry-run: cargo install --git $REPO_URL  (fallback if no prebuilt asset matches)"
     return 0
   fi
+
+  if [ -n "$_target" ]; then
+    log "Trying prebuilt binary ($_target) from $REPO_URL/releases ..."
+    if install_prebuilt "$_target" "$_dest"; then
+      return 0
+    fi
+    log "No matching prebuilt asset; falling back to cargo install"
+  fi
+
   if ! have_cmd cargo; then
-    err "cargo is required for --with-binary (install Rust from https://rustup.rs)"
+    err "could not download a prebuilt binary and cargo is not on PATH"
+    err "install Rust from https://rustup.rs, or download a release from $REPO_URL/releases"
     return 1
   fi
   log "Installing mcp2cli with cargo install --git $REPO_URL ..."
@@ -536,7 +721,7 @@ if [ "$opt_uninstall" -eq 1 ]; then
 else
   log "Done. Installed the mcp2cli skill to $ok location(s)."
   if [ "$opt_binary" -eq 0 ] && ! have_cmd mcp2cli; then
-    log "Tip: mcp2cli is not on PATH. Re-run with --with-binary, or:"
+    log "Tip: mcp2cli is not on PATH. Re-run with --with-binary to fetch a prebuilt binary, or:"
     log "  cargo install --git $REPO_URL"
   fi
 fi
