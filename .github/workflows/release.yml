@@ -96,15 +96,12 @@ jobs:
           file "$bin"
           # glibc ldd on a static-pie musl binary may exit 0 and print "statically linked".
           out=$(ldd "$bin" 2>&1 || true)
-          printf '%s
-' "$out"
-          if printf '%s
-' "$out" | grep -Eq 'statically linked|not a dynamic executable'; then
+          echo "$out"
+          if echo "$out" | grep -Eq 'statically linked|not a dynamic executable'; then
             echo "static: ok"
           else
             echo "error: expected a static musl binary, but ldd reported:" >&2
-            printf '%s
-' "$out" >&2
+            echo "$out" >&2
             exit 1
           fi
 
