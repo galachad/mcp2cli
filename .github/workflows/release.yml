@@ -94,12 +94,19 @@ jobs:
         run: |
           bin="target/${{ matrix.target }}/release/mcp2cli"
           file "$bin"
-          if ldd "$bin" >/dev/null 2>&1; then
-            echo "error: expected a static musl binary, but ldd reported dynamic libraries:" >&2
-            ldd "$bin" || true
+          # glibc ldd on a static-pie musl binary may exit 0 and print "statically linked".
+          out=$(ldd "$bin" 2>&1 || true)
+          printf '%s
+' "$out"
+          if printf '%s
+' "$out" | grep -Eq 'statically linked|not a dynamic executable'; then
+            echo "static: ok"
+          else
+            echo "error: expected a static musl binary, but ldd reported:" >&2
+            printf '%s
+' "$out" >&2
             exit 1
           fi
-          echo "static: ok (ldd reports a non-dynamic executable)"
 
       - name: Package
         shell: bash
@@ -123,7 +130,7 @@ jobs:
   macos:
     needs: meta
     name: apple-darwin (plus universal)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
