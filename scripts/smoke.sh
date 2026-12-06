@@ -62,4 +62,23 @@ echo "\$ mcp2cli jobs cancel <id>"
 "$BIN" jobs cancel "$SLOW" | sed 's/[0-9a-f]\{10\}/<id>/'
 echo
 run jobs prune --all-finished --dry-run
+# Stored credentials: write-only headers per server and profile (isolated config + credentials file).
+CRED_DIR=$(mktemp -d)
+export MCP2CLI_CONFIG="$CRED_DIR/servers.toml" MCP2CLI_CREDENTIALS="$CRED_DIR/credentials.toml"
+printf '[servers.everything-http]\nhttp = "%s"\n' "$URL" > "$MCP2CLI_CONFIG"
+export DEMO_API_KEY='demo-secret-0123456789'
+echo '$ mcp2cli creds set-header X-Api-Key -s everything-http --from-env DEMO_API_KEY'
+"$BIN" creds set-header X-Api-Key -s everything-http --from-env DEMO_API_KEY
+echo
+echo '$ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY   # already stored'
+"$BIN" creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY 2>&1 | sed 's/^/  /'
+echo
+run creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY --force
+run creds list
+run auth status -s everything-http
+run -s everything-http call echo --arg message="sent with a stored header"
+run creds set-header X-Api-Key -s everything-http --value nope
+run creds rm -s everything-http --all-profiles
+rm -rf "$CRED_DIR"
+unset DEMO_API_KEY MCP2CLI_CONFIG MCP2CLI_CREDENTIALS
 rm -rf "$MCP2CLI_STATE_DIR"

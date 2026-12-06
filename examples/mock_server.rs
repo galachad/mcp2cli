@@ -5,6 +5,8 @@
 //!
 //! It implements the MCP 2025-11-25 `tasks` utility for `tools/call` (tasks/get, tasks/result,
 //! tasks/list, tasks/cancel) unless `MOCK_NO_TASKS=1` is set.
+//! With `MOCK_REPORT_ENV=NAME` (and `MOCK_LOG`) it logs `env NAME=<value>` when initialized, so tests
+//! can check which environment the client passed to the spawned server.
 //! With `MOCK_LOG=<file>` every received method name (and cancellation details) is appended to
 //! that file so tests can check what the client sent.
 
@@ -168,6 +170,12 @@ fn main() {
         let error = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
         let result = match method {
             "initialize" => {
+                if let Ok(name) = std::env::var("MOCK_REPORT_ENV") {
+                    log(&format!(
+                        "env {name}={}",
+                        std::env::var(&name).unwrap_or_default()
+                    ));
+                }
                 let mut caps = json!({"tools": {}, "resources": {}, "prompts": {}});
                 if tasks_enabled {
                     caps["tasks"] =

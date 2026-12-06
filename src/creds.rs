@@ -1,8 +1,13 @@
-//! Persistent OAuth state (tokens and dynamically registered clients).
+//! Persistent credentials: OAuth state (tokens, dynamically registered clients) and static,
+//! write-only credentials (HTTP headers, stdio environment variables) per server and profile.
 //!
 //! Entries are keyed by server URL. A named profile (`--profile` / `--account`)
 //! uses the key `profile::URL`; the default profile is stored under the bare URL
 //! so existing `credentials.toml` files keep working.
+//!
+//! Static credentials live under `[static."<server>"."<profile>"]`, where `<server>` is the
+//! config name (`-s NAME`) or the URL (`--http URL`). They can be written and deleted but no
+//! command ever prints a value.
 //!
 //! Stored in `credentials.toml`, separate from `servers.toml`, with 0600 permissions on Unix
 //! and atomic (write-temp-then-rename) updates.
@@ -60,10 +65,112 @@ impl ServerCreds {
     }
 }
 
+/// One stored secret value (an HTTP header value or an environment variable value).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoredValue {
+    /// The name as the user typed it (header names are matched case-insensitively).
+    pub name: String,
+    pub value: String,
+    /// Random per-entry salt for [`StoredValue::fingerprint`].
+    #[serde(default)]
+    pub salt: String,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl std::fmt::Debug for StoredValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredValue")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+impl StoredValue {
+    /// First 8 hex characters of `sha256(salt || value)`: lets a user tell whether a value
+    /// changed without revealing any part of it (the salt never leaves the credentials file).
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.salt.as_bytes());
+        h.update([0u8]);
+        h.update(self.value.as_bytes());
+        h.finalize().iter().take(4).fold(String::new(), |mut s, b| {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    }
+}
+
+/// Static credentials for one `(server, profile)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StaticCreds {
+    /// HTTP headers keyed by lower-cased name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, StoredValue>,
+    /// Environment variables for stdio servers, keyed by exact name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, StoredValue>,
+}
+
+impl StaticCreds {
+    pub fn is_empty(&self) -> bool {
+        self.headers.is_empty() && self.env.is_empty()
+    }
+
+    /// `(name, value)` pairs ready to send.
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        self.headers
+            .values()
+            .map(|v| (v.name.clone(), v.value.clone()))
+            .collect()
+    }
+
+    pub fn env_pairs(&self) -> Vec<(String, String)> {
+        self.env
+            .values()
+            .map(|v| (v.name.clone(), v.value.clone()))
+            .collect()
+    }
+}
+
+/// What `set_header` / `set_env` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOutcome {
+    Created,
+    Replaced,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct FileData {
     #[serde(default)]
     servers: BTreeMap<String, ServerCreds>,
+    /// server (config name or URL) -> profile -> static credentials.
+    #[serde(default, rename = "static")]
+    static_creds: BTreeMap<String, BTreeMap<String, StaticCreds>>,
+}
+
+fn salt() -> Result<String> {
+    let mut buf = [0u8; 8];
+    getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("cannot get random bytes: {e}"))?;
+    Ok(buf.iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+        s
+    }))
+}
+
+fn profile_key(profile: &str) -> &str {
+    if profile.is_empty() {
+        DEFAULT_PROFILE
+    } else {
+        profile
+    }
 }
 
 #[derive(Debug)]
@@ -134,8 +241,18 @@ impl Store {
         let data = match std::fs::read_to_string(path) {
             Ok(text) => {
                 warn_if_open(path);
-                toml::from_str(&text)
-                    .with_context(|| format!("invalid credentials file {}", path.display()))?
+                // toml's own error text quotes the offending source line (and serde messages quote
+                // values), which could print a secret: report only the position.
+                toml::from_str(&text).map_err(|e| {
+                    let at = e
+                        .span()
+                        .map(|s| format!(" near line {}", text[..s.start.min(text.len())].matches('\n').count() + 1))
+                        .unwrap_or_default();
+                    anyhow::anyhow!(
+                        "invalid credentials file {}: syntax or structure error{at} (details withheld because the file contains secrets)",
+                        path.display()
+                    )
+                })?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileData::default(),
             Err(e) => {
@@ -177,10 +294,166 @@ impl Store {
         })
     }
 
+    // ----- static credentials (write-only from the CLI's point of view) -----
+
+    pub fn static_for(&self, server: &str, profile: &str) -> Option<&StaticCreds> {
+        self.data
+            .static_creds
+            .get(server)
+            .and_then(|m| m.get(profile_key(profile)))
+    }
+
+    /// `(server, profile, creds)` for every stored static entry, in key order.
+    pub fn static_entries(&self) -> impl Iterator<Item = (&str, &str, &StaticCreds)> {
+        self.data
+            .static_creds
+            .iter()
+            .flat_map(|(s, m)| m.iter().map(move |(p, c)| (s.as_str(), p.as_str(), c)))
+    }
+
+    fn put(
+        map: &mut BTreeMap<String, StoredValue>,
+        key: String,
+        name: &str,
+        value: &str,
+        force: bool,
+        what: &str,
+        now: u64,
+    ) -> Result<SetOutcome> {
+        let old = map.get(&key);
+        if old.is_some() && !force {
+            bail!(
+                "{what} '{}' is already stored; pass --force to overwrite it",
+                old.map_or(name, |o| o.name.as_str())
+            );
+        }
+        let created = old.map_or(now, |o| o.created_at);
+        let outcome = if old.is_some() {
+            SetOutcome::Replaced
+        } else {
+            SetOutcome::Created
+        };
+        map.insert(
+            key,
+            StoredValue {
+                name: name.to_string(),
+                value: value.to_string(),
+                salt: salt()?,
+                created_at: created,
+                updated_at: now,
+            },
+        );
+        Ok(outcome)
+    }
+
+    pub fn set_header(
+        &mut self,
+        server: &str,
+        profile: &str,
+        name: &str,
+        value: &str,
+        force: bool,
+        now: u64,
+    ) -> Result<SetOutcome> {
+        let sc = self
+            .data
+            .static_creds
+            .entry(server.to_string())
+            .or_default()
+            .entry(profile_key(profile).to_string())
+            .or_default();
+        let r = Self::put(
+            &mut sc.headers,
+            name.to_ascii_lowercase(),
+            name,
+            value,
+            force,
+            "header",
+            now,
+        );
+        self.prune_static();
+        r
+    }
+
+    pub fn set_env(
+        &mut self,
+        server: &str,
+        profile: &str,
+        name: &str,
+        value: &str,
+        force: bool,
+        now: u64,
+    ) -> Result<SetOutcome> {
+        let sc = self
+            .data
+            .static_creds
+            .entry(server.to_string())
+            .or_default()
+            .entry(profile_key(profile).to_string())
+            .or_default();
+        let r = Self::put(
+            &mut sc.env,
+            name.to_string(),
+            name,
+            value,
+            force,
+            "environment variable",
+            now,
+        );
+        self.prune_static();
+        r
+    }
+
+    fn prune_static(&mut self) {
+        for m in self.data.static_creds.values_mut() {
+            m.retain(|_, c| !c.is_empty());
+        }
+        self.data.static_creds.retain(|_, m| !m.is_empty());
+    }
+
+    pub fn unset_header(&mut self, server: &str, profile: &str, name: &str) -> bool {
+        let removed = self
+            .data
+            .static_creds
+            .get_mut(server)
+            .and_then(|m| m.get_mut(profile_key(profile)))
+            .is_some_and(|c| c.headers.remove(&name.to_ascii_lowercase()).is_some());
+        self.prune_static();
+        removed
+    }
+
+    pub fn unset_env(&mut self, server: &str, profile: &str, name: &str) -> bool {
+        let removed = self
+            .data
+            .static_creds
+            .get_mut(server)
+            .and_then(|m| m.get_mut(profile_key(profile)))
+            .is_some_and(|c| c.env.remove(name).is_some());
+        self.prune_static();
+        removed
+    }
+
+    /// Remove all static credentials of a server: one profile, or all of them when `profile` is `None`.
+    /// Returns the number of (header + env) values removed.
+    pub fn remove_static(&mut self, server: &str, profile: Option<&str>) -> usize {
+        let count = |c: &StaticCreds| c.headers.len() + c.env.len();
+        let n = match (self.data.static_creds.get_mut(server), profile) {
+            (Some(m), Some(p)) => m.remove(profile_key(p)).map_or(0, |c| count(&c)),
+            (Some(m), None) => {
+                let n = m.values().map(count).sum();
+                m.clear();
+                n
+            }
+            (None, _) => 0,
+        };
+        self.prune_static();
+        n
+    }
+
     pub fn save(&self) -> Result<()> {
         let text = toml::to_string_pretty(&self.data).context("cannot serialize credentials")?;
         let body = format!(
-            "# mcp2cli OAuth credentials. Contains secrets: keep private (mode 0600).\n{text}"
+            "# mcp2cli credentials (OAuth tokens and stored headers/env). Contains secrets: keep private (mode 0600).\n{text}"
         );
         write_atomic_private(&self.path, body.as_bytes())
             .with_context(|| format!("cannot write credentials file {}", self.path.display()))
@@ -389,6 +662,114 @@ mod tests {
         );
         assert!(s2.remove_for("work", "https://x/mcp").is_some());
         assert!(s2.get_for("default", "https://x/mcp").is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn static_headers_force_profiles_and_roundtrip() {
+        let dir = tmpdir("static");
+        let path = dir.join("credentials.toml");
+        let mut st = Store::load(&path).unwrap();
+        assert_eq!(
+            st.set_header(
+                "remote",
+                "default",
+                "Authorization",
+                "Bearer s3cr3t",
+                false,
+                10
+            )
+            .unwrap(),
+            SetOutcome::Created
+        );
+        // Same name in a different case collides unless forced; the error never shows the value.
+        let e = st
+            .set_header(
+                "remote",
+                "default",
+                "AUTHORIZATION",
+                "Bearer other",
+                false,
+                20,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--force") && !e.contains("s3cr3t") && !e.contains("other"),
+            "{e}"
+        );
+        let before =
+            st.static_for("remote", "default").unwrap().headers["authorization"].fingerprint();
+        assert_eq!(
+            st.set_header(
+                "remote",
+                "default",
+                "AUTHORIZATION",
+                "Bearer other",
+                true,
+                30
+            )
+            .unwrap(),
+            SetOutcome::Replaced
+        );
+        let v = &st.static_for("remote", "default").unwrap().headers["authorization"];
+        assert_eq!((v.created_at, v.updated_at), (10, 30));
+        assert_ne!(v.fingerprint(), before);
+        assert_eq!(v.fingerprint().len(), 8);
+        // Profiles are isolated; an empty profile means default.
+        st.set_header("remote", "work", "Authorization", "Bearer w", false, 5)
+            .unwrap();
+        st.set_env("local", "", "API_TOKEN", "e", false, 5).unwrap();
+        assert_eq!(
+            st.static_for("remote", "work").unwrap().header_pairs(),
+            vec![("Authorization".to_string(), "Bearer w".to_string())]
+        );
+        assert!(st.static_for("remote", "other").is_none());
+        assert_eq!(
+            st.static_for("local", "default").unwrap().env_pairs().len(),
+            1
+        );
+        st.save().unwrap();
+
+        let mut st = Store::load(&path).unwrap();
+        assert_eq!(st.static_entries().count(), 3);
+        assert!(st.unset_header("remote", "work", "authorization"));
+        assert!(!st.unset_header("remote", "work", "authorization"));
+        assert_eq!(st.static_entries().count(), 2, "empty entries are pruned");
+        assert_eq!(st.remove_static("remote", None), 1);
+        assert_eq!(st.remove_static("local", Some("default")), 1);
+        assert_eq!(st.static_entries().count(), 0);
+        // Static credentials do not disturb OAuth entries and vice versa.
+        st.entry_for("default", "https://x/mcp").access_token = Some("t".into());
+        st.set_header("https://x/mcp", "default", "X-Key", "k", false, 1)
+            .unwrap();
+        st.save().unwrap();
+        let st = Store::load(&path).unwrap();
+        assert!(st.get_for("default", "https://x/mcp").is_some());
+        assert_eq!(st.static_entries().count(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn debug_and_parse_errors_do_not_leak_values() {
+        let v = StoredValue {
+            name: "X".into(),
+            value: "hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{v:?}").contains("hunter2"));
+        let dir = tmpdir("leak");
+        let path = dir.join("credentials.toml");
+        std::fs::write(
+            &path,
+            "[static.srv.default.headers.x]\nname = \"X\"\nvalue = \"hunter2\" oops\n",
+        )
+        .unwrap();
+        let e = format!("{:#}", Store::load(&path).unwrap_err());
+        assert!(!e.contains("hunter2") && e.contains("line"), "{e}");
+        std::fs::write(&path, "[static.srv.default.headers.x]\nname = \"X\"\nvalue = 5\nsalt = \"hunter2\"\nunknown = [1,\n").unwrap();
+        let e = format!("{:#}", Store::load(&path).unwrap_err());
+        assert!(!e.contains("hunter2"), "{e}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

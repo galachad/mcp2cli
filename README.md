@@ -28,7 +28,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.2.0
+VER=0.3.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -40,7 +40,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.2.0
+VER=0.3.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -51,7 +51,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.2.0"
+$ver = "0.3.0"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
@@ -166,6 +166,8 @@ Other global options (valid before or after the subcommand):
 | `auth login [--device] [--profile NAME]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
 | `auth status [--profile NAME]` | Show stored sign-in state, including profiles (never prints tokens) |
 | `auth logout [--profile NAME] [--all]` | Forget stored tokens and the registered client |
+| `creds set-header NAME` / `set-bearer` / `set-env NAME` | Store a header / bearer token / stdio env var per server and profile (write-only; see [Stored credentials](#stored-credentials-headers-and-env)) |
+| `creds list` / `unset-header NAME` / `unset-env NAME` / `rm [--all-profiles]` | List what is stored (names + fingerprints, never values) and delete it |
 | `jobs list [--status S,...] [-s NAME]` | List [background jobs](#background-jobs) (alias `jobs ls`) |
 | `jobs status <id> [--remote]` | Job details; `--remote` also queries the server's MCP task |
 | `jobs wait <id> [--timeout SECS]` | Wait for a job; exits with its exit code |
@@ -261,6 +263,62 @@ A per-server `output = "json"` in `servers.toml` overrides the top-level default
 * Exit code `0` on success, `1` if the tool reported `isError`, `2` for CLI, connection, protocol or jq-filter errors.
   `jobs wait` / `jobs result` exit with the job's code, `130` for a canceled job and `124` when `--timeout` expires.
 * The stdio server's own stderr is passed through to your terminal.
+
+## Stored credentials (headers and env)
+
+Not every server uses OAuth. `mcp2cli creds` stores static credentials, such as an API key header, a bearer token or a
+stdio server's `GITHUB_TOKEN`, **per server and per profile**. They are added automatically to every request or spawned
+server afterwards (including [background jobs](#background-jobs) and `jobs status --remote`). They are **write-only**:
+no command can print them back.
+
+```sh
+# HTTP servers (headers). The value is asked for with a hidden prompt:
+mcp2cli creds set-header X-Api-Key -s remote
+mcp2cli creds set-bearer -s remote --profile work         # Authorization: Bearer <token>
+# Scripts / CI: from stdin or an environment variable, never from argv
+op read op://vault/remote/token | mcp2cli creds set-bearer -s remote --stdin
+mcp2cli creds set-header X-Api-Key -s remote --from-env REMOTE_API_KEY
+# stdio servers (environment variables)
+mcp2cli creds set-env GITHUB_TOKEN -s github --from-env GITHUB_TOKEN
+# Ad-hoc HTTP URL (stored under the URL instead of a config name)
+mcp2cli creds set-bearer --http https://mcp.example.com/mcp
+
+# Overwriting needs --force (also when only the capitalisation of the name differs)
+mcp2cli creds set-bearer -s remote --force
+
+mcp2cli creds list                      # server, profile, type, name, fingerprint, updated: no values
+mcp2cli creds unset-header X-Api-Key -s remote
+mcp2cli creds rm -s remote [--profile work | --all-profiles]
+mcp2cli auth status -s remote           # also names the stored headers
+```
+
+* **Key:** the server name from `servers.toml` (`-s NAME`) or the URL (`--http URL`), plus the [profile](#multiple-accounts-profiles)
+  (`--profile`, `$MCP2CLI_PROFILE`, the server's default, else `default`). Different profiles of the same server never
+  share values. An ad-hoc `--stdio "cmd"` has no stable name, so it cannot hold stored credentials (define it in `servers.toml`).
+  `set-*` checks that the name exists in the config (typo guard) and that the kind fits (headers for `http` servers, env for stdio).
+* **Where the value comes from:** a hidden terminal prompt by default, `--stdin` (one value; the trailing newline is
+  dropped) or `--from-env VAR`. There is deliberately **no `--value`**: arguments end up in shell history and in `ps`
+  (`--value` is rejected with an explanation). Without a terminal and without `--stdin`/`--from-env` the command fails
+  (exit 2) instead of prompting; this also applies with `--non-interactive` / `MCP2CLI_INTERACTIVE=0`.
+* **Overwriting:** `set-*` fails (exit 2, before asking for the value) when that name is already stored for the same
+  server and profile, unless `--force` is given. Header names match case-insensitively.
+* **Write-only:** `creds list` and `auth status` show names, profile, timestamps and a *fingerprint* (the first 8 hex
+  characters of `sha256(random salt ‖ value)`; the salt stays in the file, so it reveals nothing about the value but
+  tells you whether it changed). Values are never printed by any command, in text, JSON or TOON, nor put in error
+  messages (parse errors of the credentials file are reduced to a line number), the stored command line of background
+  jobs, or `info` / `servers` output. The only place a value exists is `credentials.toml` (mode `0600`, atomic writes).
+  *This protects against the CLI, not against someone who can read your files or your process environment.*
+* **Precedence when sending** (highest first), header names compared case-insensitively:
+  1. `--header` / `-H` on the command line
+  2. stored credentials (`creds set-header` / `set-bearer`)
+  3. `[servers.NAME.profiles.P].headers`, then `[servers.NAME].headers` in the config
+
+  For stdio servers: `--env` > stored env (`creds set-env`) > `[servers.NAME].env`.
+* **Stored `Authorization` vs OAuth:** like any explicit `Authorization` header, a stored one **wins over OAuth**: the
+  stored token is sent and OAuth (stored tokens, on-demand login) is not used for that server and profile. Remove it
+  with `creds unset-header Authorization -s NAME` to use OAuth again. `set-header Authorization` prints a note.
+* `auth logout` only touches OAuth state; stored headers and env are removed with `creds unset-*` / `creds rm`.
+* Stored `$(...)` or `${VAR}` in a value is kept literally (no expansion), unlike values in `servers.toml`.
 
 ## Background jobs
 
@@ -452,10 +510,10 @@ headers = { X-Account = "home" }
 
 ### Where tokens are stored
 
-Tokens and registered clients live in `~/.config/mcp2cli/credentials.toml` (next to `servers.toml`; the `credentials`
+Tokens, registered clients and [stored headers/env](#stored-credentials-headers-and-env) live in `~/.config/mcp2cli/credentials.toml` (next to `servers.toml`; the `credentials`
 config key or `$MCP2CLI_CREDENTIALS` override the path, the environment variable winning). The file is keyed by server
 URL (or `profile::URL` for a named profile), written atomically with mode `0600`, and kept separate from `servers.toml` so you can share the latter.
-`mcp2cli auth status` never prints tokens. `auth logout` deletes the entry (tokens and registered client) locally.
+Stored headers/env are kept under `[static."<server>"."<profile>"]` in the same file. `mcp2cli auth status` never prints tokens. `auth logout` deletes the entry (tokens and registered client) locally.
 
 Environment variables: `MCP2CLI_CREDENTIALS` (credentials path), `MCP2CLI_PROFILE` (default profile), `MCP2CLI_BROWSER` / `BROWSER` (browser command; the
 URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; overrides config `interactive`).
@@ -479,6 +537,10 @@ URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; ov
 * Each invocation starts a fresh session (spawns the stdio server / initializes HTTP again).
 * The legacy HTTP+SSE transport (pre-2025-03) is not supported.
 * Server-initiated features (sampling, roots, elicitation, subscriptions, progress/log notifications) are not handled.
+* Stored credentials: write-only by design (to change one, set it again with `--force`); no OS keychain integration (the
+  file is plain text with mode `0600`); keyed by server name or exact URL (a trailing slash makes a different key); the
+  hidden prompt reads one line (use `--stdin` for anything else); orphaned entries of servers removed from the config
+  are still listed by `creds list` and removable with `creds rm -s NAME`.
 * Image/audio/binary results are not written to files; use `--json` and decode the base64 yourself.
 * Background jobs: liveness is checked by pid, so a reused pid can briefly make a dead job look alive; there is no
   job queue or concurrency limit (each `--bg` starts a worker right away); a stdio server lives inside its job, so

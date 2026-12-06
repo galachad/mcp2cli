@@ -1,6 +1,6 @@
 ---
 name: mcp2cli
-description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, and run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks. Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
+description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, store write-only API keys/tokens per server and profile, and run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks. Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
 license: MIT
 compatibility: Requires the mcp2cli CLI (cargo install --git https://github.com/galachad/mcp2cli).
 ---
@@ -45,6 +45,26 @@ mcp2cli auth logout -s NAME [--profile work]             # or: auth logout --all
 - **Agent use:** assume non-interactive. On a 401, ask the user to run the printed `mcp2cli auth login …` command (on a headless box add `--device` and relay the printed URL and code), then retry.
 - An explicit `Authorization` header (`--header` or in config) overrides OAuth entirely.
 - Optional per-server overrides in `servers.toml`: `oauth = { client_id = "…", client_secret = "${VAR}", scopes = ["read"], auth_server = "https://auth.example.com", redirect_port = 8123 }`. Use `client_id` only when the server has no dynamic registration.
+
+## Stored credentials (set, never read)
+
+For servers that need a static API key / token (not OAuth), store it once per server and profile; mcp2cli then sends it automatically on every command, background job and spawned stdio server:
+
+```sh
+mcp2cli creds set-header X-Api-Key -s NAME [--profile work]   # hidden prompt (humans, needs a terminal)
+printf '%s' "$TOKEN" | mcp2cli creds set-bearer -s NAME --stdin # Authorization: Bearer … (agents/scripts)
+mcp2cli creds set-header X-Api-Key -s NAME --from-env MY_KEY_VAR
+mcp2cli creds set-env GITHUB_TOKEN -s NAME --from-env GITHUB_TOKEN   # stdio servers
+mcp2cli creds list                                            # names, profile, fingerprint, timestamps
+mcp2cli creds unset-header X-Api-Key -s NAME ; mcp2cli creds rm -s NAME [--all-profiles]
+```
+
+- **You can set credentials but never read them.** No command prints a stored value; do not try to extract one (`creds list` shows only names and an 8-hex fingerprint to tell whether a value changed). To change a value, set it again with `--force`.
+- Without `--force`, setting an already-stored name for the same server+profile fails (exit 2). Header names are case-insensitive.
+- **Never pass secrets as arguments** (there is no `--value`; it would leak into history and `ps`). Use `--stdin` or `--from-env VAR`. Without a terminal and without those, `set-*` fails instead of prompting: ask the user to run the prompting command themselves (or provide the value via an env var you must not echo).
+- Key = server name from `servers.toml` (`-s NAME`) or the URL (`--http URL`) + profile (`--profile`, `$MCP2CLI_PROFILE`, else `default`). Ad-hoc `--stdio "cmd"` cannot hold stored credentials.
+- Precedence when sending: `--header` > stored credentials > config headers (env: `--env` > stored env > config `env`). A stored `Authorization` header wins over OAuth (OAuth is then unused for that server/profile; `creds unset-header Authorization` restores it).
+- `mcp2cli auth status -s NAME` also lists the stored header/env **names**. `auth logout` only affects OAuth state.
 
 ## Discover
 
@@ -149,6 +169,7 @@ Stdio servers' own stderr is passed through.
 
 - **`no server given`**: pass `--stdio`, `--http`, or `-s`.
 - **Unknown / missing arguments**: run `describe TOOL`; check required fields and types.
+- **HTTP 401 with stored credentials**: the stored value is wrong or expired; ask the user to set it again (`creds set-bearer -s NAME --force`), you cannot read it back.
 - **HTTP 401**: run the printed `mcp2cli auth login …` command (it includes `--profile` when needed), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **403**: the token lacks access or scopes; log in again with the right `scopes`.
 - **`does not support Dynamic Client Registration`**: register a client with the provider and set `oauth = { client_id = "…" }` for that server.
 - **Initialize / spawn failed**: check the stdio command is on `PATH`; look at the server's stderr.

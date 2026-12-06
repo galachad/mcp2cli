@@ -474,18 +474,41 @@ pub fn stdio_target(cmd: &str, env: Vec<(String, String)>) -> Result<Target> {
     })
 }
 
+/// Overlay `over` on `base`: entries in `over` replace same-named ones (headers match
+/// case-insensitively, env vars exactly); the rest keep their order.
+pub fn merge_pairs(
+    base: Vec<(String, String)>,
+    over: Vec<(String, String)>,
+    case_insensitive: bool,
+) -> Vec<(String, String)> {
+    let same = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let mut out: Vec<(String, String)> = base
+        .into_iter()
+        .filter(|(k, _)| !over.iter().any(|(o, _)| same(o, k)))
+        .collect();
+    out.extend(over);
+    out
+}
+
 /// Parse `K:V` / `K=V` header and env pairs from the command line (no `$(...)` substitution).
+/// Errors never echo the argument: it may be a secret that was typed without its name.
 pub fn parse_header(s: &str) -> Result<(String, String)> {
     let (k, v) = s
         .split_once(':')
-        .ok_or_else(|| anyhow!("header '{s}' must look like 'Name: value'"))?;
+        .ok_or_else(|| anyhow!("--header must look like 'Name: value' (value not shown)"))?;
     Ok((k.trim().to_string(), v.trim().to_string()))
 }
 
 pub fn parse_env(s: &str) -> Result<(String, String)> {
     let (k, v) = s
         .split_once('=')
-        .ok_or_else(|| anyhow!("env '{s}' must look like KEY=VALUE"))?;
+        .ok_or_else(|| anyhow!("--env must look like KEY=VALUE (value not shown)"))?;
     Ok((k.trim().to_string(), v.to_string()))
 }
 

@@ -1,6 +1,7 @@
 mod client;
 mod coerce;
 mod config;
+mod credcmd;
 mod creds;
 mod format;
 mod jobs;
@@ -172,6 +173,11 @@ enum Cmd {
         #[command(subcommand)]
         action: AuthCmd,
     },
+    /// Store headers / environment variables per server and profile (write-only; never printed)
+    Creds {
+        #[command(subcommand)]
+        action: credcmd::CredsCmd,
+    },
     /// Inspect and control background jobs started with --background
     Jobs {
         #[command(subcommand)]
@@ -306,9 +312,10 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
         config::stdio_target(cmd, env)?
     } else if let Some(url) = &opts.http {
         let (profile, interactive) = resolve_profile(opts, None, cfg.as_ref())?;
+        let stored = stored_creds(opts, url, &profile)?;
         Target::Http {
             url: url.clone(),
-            headers,
+            headers: config::merge_pairs(stored.header_pairs(), headers, true),
             oauth: Default::default(),
             profile,
             interactive,
@@ -325,6 +332,7 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
             )
         })?;
         let (profile, interactive) = resolve_profile(opts, Some(entry), Some(&cfg))?;
+        let stored = stored_creds(opts, name, &profile)?;
         match entry
             .to_target_for(&profile, cfg.interactive)
             .with_context(|| format!("server '{name}'"))?
@@ -332,26 +340,32 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
             Target::Stdio {
                 program,
                 args,
-                env: mut base,
+                env: base,
             } => {
-                base.extend(env);
-                Target::Stdio {
-                    program,
-                    args,
-                    env: base,
-                }
+                // Precedence: --env > stored credentials > config `env`.
+                let env = config::merge_pairs(
+                    config::merge_pairs(base, stored.env_pairs(), false),
+                    env,
+                    false,
+                );
+                Target::Stdio { program, args, env }
             }
             Target::Http {
                 url,
-                headers: mut base,
+                headers: base,
                 oauth,
                 profile,
                 interactive: entry_interactive,
             } => {
-                base.extend(headers);
+                // Precedence: --header > stored credentials > config `headers`.
+                let headers = config::merge_pairs(
+                    config::merge_pairs(base, stored.header_pairs(), true),
+                    headers,
+                    true,
+                );
                 Target::Http {
                     url,
-                    headers: base,
+                    headers,
                     oauth,
                     profile,
                     interactive: entry_interactive.or(interactive),
@@ -368,6 +382,15 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
         eprintln!("warning: --env is ignored for HTTP servers");
     }
     Ok(target)
+}
+
+/// Stored static credentials for a server (config name, or URL for `--http`) and profile.
+fn stored_creds(opts: &ServerOpts, server: &str, profile: &str) -> Result<creds::StaticCreds> {
+    let store = creds::Store::load(&credentials_path(opts)?)?;
+    Ok(store
+        .static_for(server, profile)
+        .cloned()
+        .unwrap_or_default())
 }
 
 fn cmd_servers(opts: &ServerOpts) -> Result<()> {
@@ -408,13 +431,22 @@ impl std::fmt::Display for Canceled {
 impl std::error::Error for Canceled {}
 
 fn touches_server(cmd: &Cmd) -> bool {
-    !matches!(cmd, Cmd::Servers | Cmd::Auth { .. } | Cmd::Jobs { .. })
+    !matches!(
+        cmd,
+        Cmd::Servers | Cmd::Auth { .. } | Cmd::Jobs { .. } | Cmd::Creds { .. }
+    )
 }
 
 async fn run(cli: Cli, worker: Option<&jobs::Worker>) -> Result<u8> {
     let (format, jq) = resolve_format(&cli.server)?;
     if let Cmd::Jobs { action } = &cli.command {
         return cmd_jobs(&cli.server, action, format, jq.as_deref()).await;
+    }
+    if let Cmd::Creds { action } = &cli.command {
+        if cli.server.background {
+            bail!("--background only applies to commands that talk to a server");
+        }
+        return credcmd::run(&cli.server, action, format, jq.as_deref());
     }
     if cli.server.background {
         if !touches_server(&cli.command) {
@@ -775,7 +807,7 @@ async fn cmd_auth(
             let (url, headers, oauth_cfg, profile, _) = http_target(opts)?;
             if config::has_authorization(&headers) {
                 eprintln!(
-                    "warning: an explicit Authorization header is set for this server and will override the OAuth token"
+                    "warning: an Authorization header is set for this server (--header, config, or `creds set-bearer`) and will override the OAuth token"
                 );
             }
             let ctx = oauth::Ctx {
@@ -800,7 +832,11 @@ async fn cmd_auth(
                 .filter(|s| !s.is_empty())
                 .map(creds::normalize_profile)
                 .transpose()?;
-            let values: Vec<Value> = if selected {
+            let stdio_server =
+                opts.server.is_some() && matches!(resolve_target(opts)?, Target::Stdio { .. });
+            let values: Vec<Value> = if selected && stdio_server {
+                Vec::new()
+            } else if selected {
                 let (url, _, _, resolved_profile, _) = http_target(opts)?;
                 if explicit_profile.is_some() {
                     vec![oauth::status_value(&store, &resolved_profile, &url, now)]
@@ -836,6 +872,37 @@ async fn cmd_auth(
                     .map(|(p, u, _)| oauth::status_value(&store, p, u, now))
                     .collect()
             };
+            // Stored static credentials: names only, never values.
+            let mut values = values;
+            let sel_key = opts.server.clone().or_else(|| opts.http.clone());
+            if let Some(key) = sel_key.as_deref().filter(|_| selected) {
+                for v in values.iter_mut() {
+                    let p = v["profile"].as_str().unwrap_or("").to_string();
+                    let (h, e) = credcmd::stored_names(&store, key, &p);
+                    if !h.is_empty() || !e.is_empty() {
+                        v["stored_headers"] = json!(h);
+                        v["stored_env"] = json!(e);
+                    }
+                }
+                let covered: Vec<String> = values
+                    .iter()
+                    .filter_map(|v| v["profile"].as_str().map(String::from))
+                    .collect();
+                values.extend(credcmd::status_rows(&store, Some(key), &covered));
+                if let Some(p) = &explicit_profile {
+                    values.retain(|v| v["profile"].as_str() == Some(p.as_str()));
+                }
+            } else {
+                values.extend(
+                    credcmd::status_rows(&store, None, &[])
+                        .into_iter()
+                        .filter(|v| {
+                            explicit_profile
+                                .as_deref()
+                                .is_none_or(|p| v["profile"].as_str() == Some(p))
+                        }),
+                );
+            }
             // A single selected server with one profile stays an object (backward compatible).
             let payload = if selected && values.len() == 1 {
                 values[0].clone()
@@ -848,7 +915,13 @@ async fn cmd_auth(
                 } else {
                     values
                         .iter()
-                        .map(oauth::render_status)
+                        .map(|v| {
+                            if v["kind"] == "stored-credentials" {
+                                credcmd::render_status_row(v)
+                            } else {
+                                oauth::render_status(v) + &credcmd::render_stored_line(v)
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
@@ -1532,7 +1605,7 @@ async fn execute(client: &mut Client, cmd: Cmd, ctx: &ExecCtx<'_>) -> Result<Out
                 "capabilities": client.capabilities,
             }),
         ),
-        Cmd::Servers | Cmd::Auth { .. } | Cmd::Jobs { .. } => unreachable!(),
+        Cmd::Servers | Cmd::Auth { .. } | Cmd::Jobs { .. } | Cmd::Creds { .. } => unreachable!(),
     })
 }
 

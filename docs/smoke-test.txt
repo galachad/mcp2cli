@@ -104,7 +104,7 @@ demo://resource/collection/item/{itemId}  collection-item [application/json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
-Resource 7: This is a plaintext resource created at 3:45:19 PM
+Resource 7: This is a plaintext resource created at 5:21:20 PM
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
@@ -188,11 +188,11 @@ $ id=$(mcp2cli --stdio "npx -y @modelcontextprotocol/server-everything" --bg cal
 ID          STATUS       AGE  SERVER                   COMMAND
 <id>        running       Ns  npx -y @modelcontextpro… call trigger-long-running-operation
 
-$ mcp2cli jobs result 8ca309e8d1 --wait --timeout 60
+$ mcp2cli jobs result 7cdc0817ea --wait --timeout 60
 Long running operation completed. Duration: 3 seconds, Steps: 3.
 [exit 0]
 
-$ mcp2cli jobs result 9c8d3e90ee --wait -o json --jq .content[0].text
+$ mcp2cli jobs result 57a42e001d --wait -o json --jq .content[0].text
 "The sum of 1 and 2 is 3."
 [exit 0]
 
@@ -200,9 +200,44 @@ $ mcp2cli jobs cancel <id>
 <id> canceled (exit 130)
 
 $ mcp2cli jobs prune --all-finished --dry-run
-would remove 8ca309e8d1
-would remove 8ff6d4f367
-would remove 9c8d3e90ee
+would remove 7cdc0817ea
+would remove 3540e08d52
+would remove 57a42e001d
 would remove 3 job(s)
+[exit 0]
+
+$ mcp2cli creds set-header X-Api-Key -s everything-http --from-env DEMO_API_KEY
+stored header X-Api-Key for everything-http (default profile); fingerprint eeceefe7
+
+$ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY   # already stored
+  error: header 'x-api-key' is already stored for 'everything-http' (default profile); pass --force to overwrite it
+
+$ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY --force
+replaced header x-api-key for everything-http (default profile); fingerprint 0e0a0593
+[exit 0]
+
+$ mcp2cli creds list
+SERVER               PROFILE    TYPE    NAME                     FINGERPRINT UPDATED
+everything-http      default    header  x-api-key                0e0a0593    2026-12-06T16:21:29Z
+[exit 0]
+
+$ mcp2cli auth status -s everything-http
+http://127.0.0.1:3187/mcp
+  profile: default
+  status:  not logged in
+  file:    /tmp/tmp.WQQzodkxhJ/credentials.toml
+  stored headers: x-api-key
+[exit 0]
+
+$ mcp2cli -s everything-http call echo --arg message=sent with a stored header
+Echo: sent with a stored header
+[exit 0]
+
+$ mcp2cli creds set-header X-Api-Key -s everything-http --value nope
+error: refusing to take a secret from the command line: it would end up in your shell history and in `ps`. Omit it to be prompted (hidden), or use --stdin or --from-env VAR
+[exit 2]
+
+$ mcp2cli creds rm -s everything-http --all-profiles
+removed 1 stored value(s) for everything-http
 [exit 0]
 

@@ -76,3 +76,17 @@ jobs:
           "$B" jobs status "$plain" -o json --jq .status | grep -q canceled
           "$B" jobs logs "$plain"
           "$B" jobs prune --all-finished
+      - name: Stored credentials smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MCP2CLI_CREDENTIALS="$RUNNER_TEMP/creds.toml" MCP2CLI_CONFIG="$RUNNER_TEMP/none.toml"
+          B=target/debug/mcp2cli.exe
+          export DEMO_TOKEN=win-secret-123
+          "$B" creds set-bearer --http http://127.0.0.1:9/mcp --from-env DEMO_TOKEN
+          if "$B" creds set-bearer --http http://127.0.0.1:9/mcp --from-env DEMO_TOKEN; then echo "overwrite must need --force"; exit 1; fi
+          "$B" creds set-bearer --http http://127.0.0.1:9/mcp --from-env DEMO_TOKEN --force
+          out=$("$B" creds list 2>&1)
+          echo "$out"
+          if echo "$out" | grep -q win-secret; then echo "value leaked"; exit 1; fi
+          "$B" creds rm --http http://127.0.0.1:9/mcp
