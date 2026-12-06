@@ -706,6 +706,27 @@ fn detach(cmd: &mut std::process::Command) {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    // Windows children inherit every inheritable handle. If our stdout is a pipe (e.g. inside
+    // `id=$(mcp2cli --bg …)`), the worker would hold it open and the caller would block until
+    // the job ends. The launcher exits right after spawning, so drop inheritance on our own
+    // std handles; the worker gets the log file handles that `Command` passes explicitly.
+    #[allow(clippy::upper_case_acronyms)]
+    type HANDLE = *mut std::ffi::c_void;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> HANDLE;
+        fn SetHandleInformation(h_object: HANDLE, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE are (DWORD)-10, -11, -12.
+    for n in [-10i32, -11, -12] {
+        // SAFETY: plain Win32 calls on this process's standard handles; failures are ignored.
+        unsafe {
+            let h = GetStdHandle(n as u32);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -66,8 +66,12 @@ jobs:
           id=$("$B" --stdio "$M" --bg call slow --arg seconds=1)
           "$B" jobs list
           test "$("$B" jobs result "$id" --wait --timeout 60)" = "slept 1s"
+          start=$SECONDS
           plain=$("$B" --stdio "$M" --bg call slow --arg seconds=60 --no-task)
+          # The launcher must return at once, not when the job ends (handle inheritance).
+          test $((SECONDS - start)) -lt 15
           sleep 2
+          "$B" jobs status "$plain" -o json --jq .status | grep -q running
           "$B" jobs cancel "$plain"
           "$B" jobs status "$plain" -o json --jq .status | grep -q canceled
           "$B" jobs logs "$plain"
