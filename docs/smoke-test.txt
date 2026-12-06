@@ -104,7 +104,7 @@ demo://resource/collection/item/{itemId}  collection-item [application/json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
-Resource 7: This is a plaintext resource created at 6:47:35 PM
+Resource 7: This is a plaintext resource created at 3:45:19 PM
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
@@ -171,7 +171,7 @@ $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools -o toon -
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools --jq [[
-error: invalid jq filter '[[': (Delim("["), ""); (Delim("["), "")
+error: invalid jq filter '[[': syntax error
 [exit 2]
 
 $ mcp2cli --http http://127.0.0.1:3187/mcp call echo --arg message=over http
@@ -180,5 +180,29 @@ Echo: over http
 
 $ mcp2cli --http http://127.0.0.1:3187/mcp call get-sum --arg a=19 --arg b=23
 The sum of 19 and 23 is 42.
+[exit 0]
+
+$ id=$(mcp2cli --stdio "npx -y @modelcontextprotocol/server-everything" --bg call trigger-long-running-operation --arg duration=3 --arg steps=3)
+<id>
+
+ID          STATUS       AGE  SERVER                   COMMAND
+<id>        running       Ns  npx -y @modelcontextpro… call trigger-long-running-operation
+
+$ mcp2cli jobs result 8ca309e8d1 --wait --timeout 60
+Long running operation completed. Duration: 3 seconds, Steps: 3.
+[exit 0]
+
+$ mcp2cli jobs result 9c8d3e90ee --wait -o json --jq .content[0].text
+"The sum of 1 and 2 is 3."
+[exit 0]
+
+$ mcp2cli jobs cancel <id>
+<id> canceled (exit 130)
+
+$ mcp2cli jobs prune --all-finished --dry-run
+would remove 8ca309e8d1
+would remove 8ff6d4f367
+would remove 9c8d3e90ee
+would remove 3 job(s)
 [exit 0]
 

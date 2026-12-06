@@ -44,3 +44,22 @@ done
 URL="http://127.0.0.1:$PORT/mcp"
 run --http "$URL" call echo --arg message="over http"
 run --http "$URL" call get-sum --arg a=19 --arg b=23
+
+# Background jobs (isolated state dir). server-everything has no MCP tasks, so this is the plain path.
+export MCP2CLI_STATE_DIR=$(mktemp -d)
+echo "\$ id=\$(mcp2cli --stdio \"$SERVER\" --bg call trigger-long-running-operation --arg duration=3 --arg steps=3)"
+ID=$("$BIN" --stdio "$SERVER" --bg call trigger-long-running-operation --arg duration=3 --arg steps=3 2>/dev/null)
+echo "$ID" | sed 's/[0-9a-f]\{10\}/<id>/'
+echo
+"$BIN" jobs list | sed 's/[0-9a-f]\{10\}/<id>      /; s/ [0-9]*s  / Ns  /'
+echo
+run jobs result "$ID" --wait --timeout 60
+HID=$("$BIN" --http "$URL" --bg call get-sum --arg a=1 --arg b=2 2>/dev/null)
+run jobs result "$HID" --wait -o json --jq '.content[0].text'
+SLOW=$("$BIN" --http "$URL" --bg call trigger-long-running-operation --arg duration=60 2>/dev/null)
+sleep 2
+echo "\$ mcp2cli jobs cancel <id>"
+"$BIN" jobs cancel "$SLOW" | sed 's/[0-9a-f]\{10\}/<id>/'
+echo
+run jobs prune --all-finished --dry-run
+rm -rf "$MCP2CLI_STATE_DIR"

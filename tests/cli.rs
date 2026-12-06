@@ -52,7 +52,7 @@ fn stdio_lists_tools() {
 
     let o = run(&["--stdio", &stdio_arg(), "tools", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 4);
+    assert_eq!(v.as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn jq_filters_call_and_lists() {
 
     let o = run(&["--stdio", &stdio_arg(), "tools", "--jq", ".[].name"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(out(&o).trim(), "echo\nadd\njoin\nfail");
+    assert_eq!(out(&o).trim(), "echo\nadd\njoin\nfail\nslow\nreport");
 
     // multiple results, JSON is compact NDJSON
     let o = run(&[
@@ -381,7 +381,10 @@ fn jq_filters_call_and_lists() {
         "-o",
         "json",
     ]);
-    assert_eq!(out(&o).trim(), "\"echo\"\n\"add\"\n\"join\"\n\"fail\"");
+    assert_eq!(
+        out(&o).trim(),
+        "\"echo\"\n\"add\"\n\"join\"\n\"fail\"\n\"slow\"\n\"report\""
+    );
 }
 
 #[test]
@@ -432,7 +435,7 @@ fn toon_output_and_json_alias() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     // tabular array of uniform objects
-    assert!(s.contains("[4]{name}:") || s.contains("name:"), "{s}");
+    assert!(s.contains("[6]{name}:") || s.contains("name:"), "{s}");
     assert!(s.contains("echo") && s.contains("fail"), "{s}");
 }
 

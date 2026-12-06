@@ -1,6 +1,6 @@
 ---
 name: mcp2cli
-description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, and render token-efficient TOON output. Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
+description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, and run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks. Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
 license: MIT
 compatibility: Requires the mcp2cli CLI (cargo install --git https://github.com/galachad/mcp2cli).
 ---
@@ -25,7 +25,7 @@ mcp2cli --http https://example.com/mcp --header "Authorization: Bearer $TOKEN" t
 mcp2cli -s everything call echo --arg message=hi
 ```
 
-Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60), `--config FILE` or `$MCP2CLI_CONFIG`, `--profile/--account NAME` or `$MCP2CLI_PROFILE` (OAuth account), `--non-interactive` (alias `--no-login`).
+Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60; no limit for background tool calls), `--background`/`--bg` (see [Background jobs](#background-jobs-long-calls)), `--config FILE` or `$MCP2CLI_CONFIG`, `--profile/--account NAME` or `$MCP2CLI_PROFILE` (OAuth account), `--non-interactive` (alias `--no-login`).
 
 ## OAuth (HTTP servers)
 
@@ -71,6 +71,28 @@ Coerce `--arg key=value` using the tool's `inputSchema` (`describe` first if uns
 mcp2cli -s everything call get-sum --arg a=2 --arg b=40.5
 mcp2cli -s everything call get-sum --json-args '{"a": 1, "b": 2}'
 ```
+
+## Background jobs (long calls)
+
+Use a background job whenever a tool call may take longer than ~30s, or when you want to keep working while it runs. `--bg` works with any server command (`call`, `read`, `prompt`, `tools`, …):
+
+```sh
+id=$(mcp2cli -s NAME --bg call TOOL --arg k=v)   # prints only the job id on stdout
+mcp2cli jobs status "$id"                        # status, pid, MCP task status, error
+mcp2cli jobs result "$id" --wait --timeout 600   # block until done, print the result, exit with its code
+mcp2cli jobs result "$id" -o toon --jq '.items'  # re-render a finished result in any format
+mcp2cli jobs logs "$id" [--follow]               # the job's stdout+stderr
+mcp2cli jobs cancel "$id"                        # stop it (also cancels the server-side work)
+mcp2cli jobs list [--status running,failed] [-s NAME]
+mcp2cli jobs rm "$id" ; mcp2cli jobs prune [--older-than 7d | --all-finished]
+```
+
+- Ids are 10 hex chars; any unique prefix works (`jobs result 3fa`).
+- With `-o json`, `--bg` prints the job object (`.id`, `.pid`, `.dir`) instead of the bare id.
+- Background jobs always run **non-interactive**: if OAuth login is needed the job fails with the `mcp2cli auth login …` hint (see `jobs result`/`jobs logs`). Log in first, then start the job.
+- Exit codes of `jobs wait` / `jobs result`: the job's own code (0 / 1 tool error / 2 failure), `130` canceled, `124` your `--timeout` expired (job keeps running), `2` lost (worker died) or still running without `--wait`.
+- Job state lives in `~/.local/state/mcp2cli/jobs/<id>/` (`$MCP2CLI_STATE_DIR` to override). Header/env values are redacted in stored argv; results may contain sensitive tool output, so `jobs rm` them when done.
+- **MCP tasks:** if the server supports the 2025-11-25 `tasks` utility for a tool (`execution.taskSupport`), a background call runs as a task (`tasks/get` polling, `tasks/result`, `tasks/cancel` on cancel) and `jobs status` shows the remote task id/status. `jobs status ID --remote` asks an HTTP server directly. In the foreground, `call TOOL --task` uses a task and waits for it; tools with `taskSupport: required` always use one. Servers without tasks get a normal call.
 
 ## Output and jq
 
@@ -118,6 +140,8 @@ headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
 | 0 | Success |
 | 1 | The tool returned `isError` (content may still be printed) |
 | 2 | CLI, connection, protocol, config, or jq-filter error |
+| 124 | `jobs wait` / `jobs result --wait` timed out |
+| 130 | The background job was canceled |
 
 Stdio servers' own stderr is passed through.
 
@@ -131,4 +155,6 @@ Stdio servers' own stderr is passed through.
 - **`$(…)` failed or timed out**: run the command yourself; confirm it prints only the token to stdout.
 - **Invalid jq filter**: exit 2; quote the filter so the shell does not eat it.
 - **Binary results / images**: text mode summarises them; use `--json` or `-o toon` for the data.
+- **Job `lost`**: the worker process died without recording a result; read `mcp2cli jobs logs ID`.
+- **Job failed with a 401 hint**: background jobs never log in interactively; run the printed `auth login` command, then start the job again.
 - Each invocation starts a **fresh session**. There is no legacy HTTP+SSE transport.

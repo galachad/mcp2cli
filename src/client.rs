@@ -8,7 +8,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Task statuses after which a task never changes again (MCP 2025-11-25 tasks utility).
+pub const TASK_TERMINAL: [&str; 3] = ["completed", "failed", "cancelled"];
 
 /// The server answered HTTP 401. Carries the `WWW-Authenticate` challenge so callers can start OAuth.
 #[derive(Debug, Clone)]
@@ -32,6 +35,11 @@ pub struct Client {
     pub server_info: Value,
     pub capabilities: Value,
     pub protocol_version: String,
+    /// The id of a request that was sent but whose response has not been read yet
+    /// (set while a request is in flight, so a dropped request can be cancelled).
+    pub inflight_request: Option<u64>,
+    /// The remote task id of a task-augmented call that has not finished yet.
+    pub current_task: Option<String>,
 }
 
 enum Transport {
@@ -139,6 +147,7 @@ impl Client {
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::inherit())
+                    .env_remove("MCP2CLI_JOB_DIR")
                     .kill_on_drop(true);
                 let mut child = cmd
                     .spawn()
@@ -180,6 +189,8 @@ impl Client {
             server_info: Value::Null,
             capabilities: Value::Null,
             protocol_version: String::new(),
+            inflight_request: None,
+            current_task: None,
         };
         c.initialize().await?;
         Ok(c)
@@ -210,27 +221,111 @@ impl Client {
         self.notify("notifications/initialized", None).await
     }
 
-    /// Send a request and wait for its response `result`.
+    /// Send a request and wait for its response `result` (bounded by the client timeout).
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let timeout = Some(self.timeout);
+        self.request_with_timeout(method, params, timeout).await
+    }
+
+    /// Send a request and wait for its response `result`; `None` waits forever.
+    pub async fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let timeout = self.timeout;
+        self.inflight_request = Some(id);
         let fut = async {
             match &mut self.transport {
                 Transport::Stdio(s) => s.request(&msg, id).await,
                 Transport::Http(h) => h.request(&msg, id).await,
             }
         };
-        let resp = tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            anyhow!(
-                "timed out after {}s waiting for '{method}'",
-                timeout.as_secs()
-            )
-        })??;
+        let resp = match timeout {
+            Some(t) => tokio::time::timeout(t, fut).await.map_err(|_| {
+                anyhow!("timed out after {}s waiting for '{method}'", t.as_secs())
+            })??,
+            None => fut.await?,
+        };
+        self.inflight_request = None;
         into_result(resp)
     }
 
+    /// Whether the server accepts task-augmented `tools/call` requests.
+    pub fn supports_tool_tasks(&self) -> bool {
+        self.capabilities
+            .pointer("/tasks/requests/tools/call")
+            .is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether the server implements `tasks/cancel`.
+    pub fn supports_task_cancel(&self) -> bool {
+        self.capabilities
+            .pointer("/tasks/cancel")
+            .is_some_and(|v| !v.is_null())
+    }
+
+    /// Call a tool as an MCP task: create it, poll `tasks/get` until it is terminal (or needs
+    /// input), then fetch `tasks/result`. `on_update` sees every task object received.
+    /// If the server answers with a plain result (it ignored the task field), that is returned.
+    pub async fn call_tool_as_task(
+        &mut self,
+        mut params: Value,
+        ttl_ms: Option<u64>,
+        result_timeout: Option<Duration>,
+        on_update: &mut dyn FnMut(&Value),
+    ) -> Result<Value> {
+        params["task"] = match ttl_ms {
+            Some(t) => json!({"ttl": t}),
+            None => json!({}),
+        };
+        let created = self.request("tools/call", params).await?;
+        let Some(task) = created.get("task").filter(|t| t.is_object()).cloned() else {
+            return Ok(created);
+        };
+        let task_id = task
+            .get("taskId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("server created a task without a taskId: {created}"))?
+            .to_string();
+        self.current_task = Some(task_id.clone());
+        on_update(&task);
+        let mut current = task;
+        loop {
+            let status = current
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("working");
+            if TASK_TERMINAL.contains(&status) || status == "input_required" {
+                break;
+            }
+            tokio::time::sleep(poll_interval(&current)).await;
+            current = self
+                .request("tasks/get", json!({"taskId": task_id}))
+                .await
+                .with_context(|| format!("polling task {task_id}"))?;
+            on_update(&current);
+        }
+        let status = current
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let res = self
+            .request_with_timeout("tasks/result", json!({"taskId": task_id}), result_timeout)
+            .await;
+        self.current_task = None;
+        match res {
+            Err(e) if status == "cancelled" => {
+                Err(e.context(format!("task {task_id} was cancelled")))
+            }
+            Err(e) => Err(e.context(format!("fetching the result of task {task_id}"))),
+            Ok(v) => Ok(v),
+        }
+    }
     pub async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()> {
         let mut msg = json!({"jsonrpc": "2.0", "method": method});
         if let Some(p) = params {
@@ -459,9 +554,43 @@ impl Http {
     }
 }
 
+/// How long to wait before the next `tasks/get`: the server's `pollInterval`, clamped.
+pub fn poll_interval(task: &Value) -> Duration {
+    let ms = task
+        .get("pollInterval")
+        .and_then(Value::as_u64)
+        .unwrap_or(1000);
+    Duration::from_millis(ms.clamp(50, 30_000))
+}
+
+/// A tool's `execution.taskSupport`: `required`, `optional` or `forbidden` (the default).
+pub fn tool_task_support(tool: &Value) -> &str {
+    tool.pointer("/execution/taskSupport")
+        .and_then(Value::as_str)
+        .unwrap_or("forbidden")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_helpers() {
+        assert_eq!(poll_interval(&json!({})), Duration::from_millis(1000));
+        assert_eq!(
+            poll_interval(&json!({"pollInterval": 5})),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            poll_interval(&json!({"pollInterval": 2500})),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(tool_task_support(&json!({"name": "x"})), "forbidden");
+        assert_eq!(
+            tool_task_support(&json!({"execution": {"taskSupport": "required"}})),
+            "required"
+        );
+    }
 
     #[test]
     fn sse_parser_handles_split_chunks_and_crlf() {

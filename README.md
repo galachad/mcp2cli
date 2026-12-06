@@ -28,7 +28,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.1.0
+VER=0.2.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -40,7 +40,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.1.0
+VER=0.2.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -51,7 +51,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.1.0"
+$ver = "0.2.0"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
@@ -147,7 +147,8 @@ Other global options (valid before or after the subcommand):
 | `--jq '<filter>'` | Apply a [jq](https://jqlang.github.io/jq/) expression to the JSON value before rendering (built-in; no `jq` binary needed) |
 | `--profile, --account <name>` | Credential profile (separate OAuth tokens for the same server URL). Also `$MCP2CLI_PROFILE` |
 | `--non-interactive, --no-login` | Never start an OAuth login automatically; fail on HTTP 401 instead |
-| `--timeout <secs>` | Per-request timeout (default 60) |
+| `--timeout <secs>` | Per-request timeout (default 60; background tool calls have no limit unless set). For `jobs wait`/`jobs result --wait`: how long to wait |
+| `--background, --bg` | Run the command as a detached [background job](#background-jobs) and print its id |
 
 ### Subcommands
 
@@ -155,7 +156,7 @@ Other global options (valid before or after the subcommand):
 |---------|--------------|
 | `tools` | List tools as `name(arg: type, optional?: type)` plus a description |
 | `describe <tool>` | Full description and argument list of one tool |
-| `call <tool> [--arg k=v]... [--json-args '{...}']` | Call a tool and print its content |
+| `call <tool> [--arg k=v]... [--json-args '{...}'] [--task \| --no-task] [--task-ttl SECS]` | Call a tool and print its content (`--task`: run it as an [MCP task](#mcp-tasks)) |
 | `resources` | List resources and resource templates |
 | `read <uri>` | Read a resource |
 | `prompts` | List prompts |
@@ -165,6 +166,13 @@ Other global options (valid before or after the subcommand):
 | `auth login [--device] [--profile NAME]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
 | `auth status [--profile NAME]` | Show stored sign-in state, including profiles (never prints tokens) |
 | `auth logout [--profile NAME] [--all]` | Forget stored tokens and the registered client |
+| `jobs list [--status S,...] [-s NAME]` | List [background jobs](#background-jobs) (alias `jobs ls`) |
+| `jobs status <id> [--remote]` | Job details; `--remote` also queries the server's MCP task |
+| `jobs wait <id> [--timeout SECS]` | Wait for a job; exits with its exit code |
+| `jobs result <id> [--wait]` | Print a finished job's result (honours `-o`/`--json`/`--jq`) |
+| `jobs logs <id> [--follow]` | The job's stdout + stderr |
+| `jobs cancel <id> [--grace SECS]` | Cancel cooperatively (MCP cancel), then kill after the grace period |
+| `jobs rm <id>... [--force]` / `jobs prune [--older-than AGE \| --all-finished] [--dry-run]` | Delete jobs |
 
 ### Calling tools
 
@@ -251,7 +259,56 @@ A per-server `output = "json"` in `servers.toml` overrides the top-level default
   embedded resources print their text.
 * If a tool has only `structuredContent`, that is printed as JSON in text mode.
 * Exit code `0` on success, `1` if the tool reported `isError`, `2` for CLI, connection, protocol or jq-filter errors.
+  `jobs wait` / `jobs result` exit with the job's code, `130` for a canceled job and `124` when `--timeout` expires.
 * The stdio server's own stderr is passed through to your terminal.
+
+## Background jobs
+
+Long tool calls don't have to block your shell (or your agent). Add `--background` / `--bg` to any command
+that talks to a server (`call`, `read`, `prompt`, `tools`, `describe`, `resources`, `prompts`, `info`):
+
+```sh
+$ id=$(mcp2cli -s everything --bg call trigger-long-running-operation --arg duration=30)
+started background job 3fa9c21b07 (pid 41822); follow it with `mcp2cli jobs status 3fa9c21b07` …
+$ mcp2cli jobs list
+ID          STATUS       AGE  SERVER                   COMMAND
+3fa9c21b07  running       4s  everything               call trigger-long-running-operation
+$ mcp2cli jobs result 3fa --wait          # any unique id prefix works
+Long running operation completed. Duration: 30 seconds, Steps: 5.
+$ mcp2cli jobs result 3fa -o json --jq '.content[0].text'   # re-render later in any format
+```
+
+* `--bg` spawns a detached copy of mcp2cli (own process group on Unix, `DETACHED_PROCESS` on Windows) that runs the
+  same command and survives the terminal closing. It prints the job id (or, with `-o json`, the job object).
+* The worker always runs **non-interactive**: it never opens a browser. If OAuth login is needed the job fails
+  with the `mcp2cli auth login …` hint. Sign in first, then start the job.
+* Background tool calls have no request timeout unless you pass `--timeout`.
+* State is kept in `$MCP2CLI_STATE_DIR`, else `$XDG_STATE_HOME/mcp2cli`, else `~/.local/state/mcp2cli`
+  (`%LOCALAPPDATA%\mcp2cli\state` on Windows), one directory per job under `jobs/<id>/`:
+  `meta.json` (id, argv, server, profile, pid, timestamps), `state.json` (status `queued|running|succeeded|failed|canceled|lost`,
+  exit code, error, MCP task), `output.log` (worker stdout+stderr) and `result.json` (the raw JSON result, so
+  `jobs result` can render it as text, JSON or TOON and apply `--jq`). Files are created `0600` in a `0700` directory.
+* **Secrets:** `--header`/`-H` and `--env`/`-e` values are redacted in the stored argv (`Authorization: <redacted>`),
+  and expanded config headers / OAuth tokens are never written to job files. Tool *results* are stored as returned.
+* `jobs cancel` asks the worker to stop: it sends `tasks/cancel` for a task-backed call, or
+  `notifications/cancelled` for a plain in-flight request, then exits with status `canceled` (exit code 130). If the
+  worker does not stop within `--grace` seconds (default 5) its process group / tree is killed.
+* A job whose worker died without recording a result (crash, `kill -9`, reboot) is detected via its pid and marked `lost`.
+* `jobs prune` removes finished jobs older than 7 days (`--older-than 12h`, or `--all-finished`); running jobs are never pruned.
+
+### MCP tasks
+
+mcp2cli implements the requestor side of the MCP 2025-11-25 [tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
+utility for `tools/call`. When the server declares `capabilities.tasks.requests.tools.call` and the tool's
+`execution.taskSupport` is `optional` or `required`:
+
+* background calls are sent as task-augmented requests (`params.task.ttl`, default 24h, `--task-ttl SECS`), then
+  `tasks/get` is polled (honouring `pollInterval`) and `tasks/result` fetched; the remote task id and last status are
+  stored in the job (`jobs status`), `jobs status <id> --remote` asks an HTTP server with `tasks/get`, and
+  `jobs cancel` sends `tasks/cancel`;
+* in the foreground, `call TOOL --task` does the same and waits (status changes go to stderr); tools with
+  `taskSupport: "required"` always use a task, `--no-task` opts out for `optional` ones;
+* if the server or tool does not support tasks, mcp2cli falls back to a normal call (with a note when `--task` was given).
 
 ## Config file
 
@@ -405,7 +462,8 @@ URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; ov
 
 ## Protocol notes
 
-* JSON-RPC 2.0, MCP protocol version `2025-06-18` (the server may negotiate a different one).
+* JSON-RPC 2.0, MCP protocol version `2025-11-25` (the server may negotiate an older one).
+* Tasks (`tasks/get`, `tasks/result`, `tasks/cancel`) for `tools/call`; cancellation via `notifications/cancelled`.
 * stdio: newline-delimited JSON. Server-to-client `ping` is answered; other server requests
   (sampling, roots, elicitation) get a "method not found" error.
 * Streamable HTTP: `POST` with `Accept: application/json, text/event-stream`; both JSON and SSE responses are handled,
@@ -422,13 +480,18 @@ URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; ov
 * The legacy HTTP+SSE transport (pre-2025-03) is not supported.
 * Server-initiated features (sampling, roots, elicitation, subscriptions, progress/log notifications) are not handled.
 * Image/audio/binary results are not written to files; use `--json` and decode the base64 yourself.
+* Background jobs: liveness is checked by pid, so a reused pid can briefly make a dead job look alive; there is no
+  job queue or concurrency limit (each `--bg` starts a worker right away); a stdio server lives inside its job, so
+  `jobs status --remote` only works for HTTP servers, and reconnecting uses config headers / stored OAuth tokens
+  (CLI `--header` values are not stored). Tasks: `input_required` is handled by calling `tasks/result`, but
+  elicitation/sampling requests from the server are still answered with "method not found"; no `tasks/list` command.
 
 ## Development
 
 ```sh
 cargo build --release
 cargo clippy --all-targets -- -D warnings
-cargo test                 # unit tests + end-to-end tests against mock stdio / HTTP / OAuth (auth + MCP) servers
+cargo build --examples && cargo test   # unit + e2e tests (mock stdio / HTTP / OAuth servers, background jobs, MCP tasks)
 ./scripts/smoke.sh         # needs node/npx: runs against @modelcontextprotocol/server-everything
 shellcheck -s sh install.sh
 ./scripts/test-install.sh  # installs into a throwaway HOME for each harness

@@ -215,6 +215,78 @@ pub fn render_prompt_result(res: &Value) -> String {
     out
 }
 
+/// Print a command result: the same rendering for a live command and for `jobs result`.
+///
+/// `kind` names the command that produced `value` (`tools`, `describe`, `call`, `resources`,
+/// `read`, `prompts`, `prompt`, `info`); anything else is printed as JSON in text mode.
+pub fn present(
+    kind: &str,
+    value: &Value,
+    format: crate::format::OutputFormat,
+    jq: Option<&str>,
+) -> anyhow::Result<()> {
+    use crate::format::emit;
+    let empty = Vec::new();
+    let arr = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    match kind {
+        "tools" => emit(format, jq, value, || render_tools(&arr(value))),
+        "describe" => emit(format, jq, value, || render_tool_detail(value)),
+        "call" => {
+            let filter_input = if jq.is_some() {
+                crate::format::call_filter_input(value)
+            } else {
+                value.clone()
+            };
+            emit(format, jq, &filter_input, || {
+                let text = render_call_result(value);
+                if text.is_empty() || text.ends_with('\n') {
+                    text
+                } else {
+                    format!("{text}\n")
+                }
+            })
+        }
+        "resources" => emit(format, jq, value, || {
+            let resources = value
+                .get("resources")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
+            let templates = value
+                .get("resourceTemplates")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
+            let mut s = render_resources(resources, "resources");
+            if !templates.is_empty() {
+                s.push_str("\nTemplates:\n");
+                s.push_str(&render_resources(templates, "templates"));
+            }
+            s
+        }),
+        "read" => emit(format, jq, value, || {
+            value
+                .get("contents")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(render_resource_contents)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n"
+                })
+                .unwrap_or_default()
+        }),
+        "prompts" => emit(format, jq, value, || render_prompts(&arr(value))),
+        "prompt" => emit(format, jq, value, || render_prompt_result(value)),
+        _ => emit(format, jq, value, || {
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(value).unwrap_or_default()
+            )
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

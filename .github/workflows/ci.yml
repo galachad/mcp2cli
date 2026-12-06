@@ -41,3 +41,34 @@ jobs:
         run: |
           cargo build --examples
           cargo test
+
+  # The release workflow ships Windows binaries: make sure they build, and smoke-test background
+  # jobs (detached worker, cancel/kill via taskkill, pid liveness via tasklist) on a real Windows host.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --all-targets --examples
+      - name: Unit tests
+        shell: bash # config tests run `$(...)` through sh (Git Bash)
+        run: cargo test --bin mcp2cli
+      - name: Background job smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MCP2CLI_STATE_DIR="$RUNNER_TEMP/mcp2cli-state" MCP2CLI_CONFIG="$RUNNER_TEMP/none.toml"
+          B=target/debug/mcp2cli.exe
+          M=target/debug/examples/mock_server.exe
+          "$B" --stdio "$M" call add --arg a=1 --arg b=2
+          id=$("$B" --stdio "$M" --bg call slow --arg seconds=1)
+          "$B" jobs list
+          test "$("$B" jobs result "$id" --wait --timeout 60)" = "slept 1s"
+          plain=$("$B" --stdio "$M" --bg call slow --arg seconds=60 --no-task)
+          sleep 2
+          "$B" jobs cancel "$plain"
+          "$B" jobs status "$plain" -o json --jq .status | grep -q canceled
+          "$B" jobs logs "$plain"
+          "$B" jobs prune --all-finished
