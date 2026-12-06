@@ -63,8 +63,30 @@ mcp2cli creds unset-header X-Api-Key -s NAME ; mcp2cli creds rm -s NAME [--all-p
 - Without `--force`, setting an already-stored name for the same server+profile fails (exit 2). Header names are case-insensitive.
 - **Never pass secrets as arguments** (there is no `--value`; it would leak into history and `ps`). Use `--stdin` or `--from-env VAR`. Without a terminal and without those, `set-*` fails instead of prompting: ask the user to run the prompting command themselves (or provide the value via an env var you must not echo).
 - Key = server name from `servers.toml` (`-s NAME`) or the URL (`--http URL`) + profile (`--profile`, `$MCP2CLI_PROFILE`, else `default`). Ad-hoc `--stdio "cmd"` cannot hold stored credentials.
-- Precedence when sending: `--header` > stored credentials > config headers (env: `--env` > stored env > config `env`). A stored `Authorization` header wins over OAuth (OAuth is then unused for that server/profile; `creds unset-header Authorization` restores it).
-- `mcp2cli auth status -s NAME` also lists the stored header/env **names**. `auth logout` only affects OAuth state.
+- Precedence when sending: `--header` / `--env` always win. For a name declared as *sourced* in the config (see below), the config itself already consults the store then the env (do not also expect a second auto-applied stored header of the same name). For any other name: stored credentials beat a plain config string.
+- A stored `Authorization` header (or a sourced one that resolves) wins over OAuth. `creds unset-header Authorization` restores OAuth for that server/profile.
+- `mcp2cli auth status -s NAME` also lists stored header/env **names** and, for sourced entries, the source used (`store` / `env` / `missing`). `info` has `credentialSources`. `auth logout` only affects OAuth state.
+
+### Store then env in `servers.toml`
+
+A header or env var can be a table so mcp2cli reads the internal store first and falls back to the environment (resolved in the process that talks to the server, including a `--bg` worker, which inherits the starter's env):
+
+```toml
+[servers.remote]
+http = "https://mcp.example.com/mcp"
+headers = { Authorization = { credential = "token", env = "REMOTE_TOKEN", format = "Bearer {}" } }
+
+[servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = { env = "GH_TOKEN" } }   # credential defaults to GITHUB_TOKEN
+```
+
+- `credential` is the store name (`creds set-header token -s remote` in the example). Defaults to the header/env name.
+- `env` is a string or a list (tried in order; empty is skipped). `format` is an optional `"…{}…"` template. `required = false` omits the header if nothing is found (default is to exit 2, naming the store key and env vars, never the value). `default` is a last-resort literal.
+- When `format = "Bearer {}"`, store the raw token (`creds set-header`), not `creds set-bearer`, or the header becomes `Bearer Bearer …`.
+- `[servers.NAME.profiles.P]` can override these tables (env overlays work on stdio servers too).
+- Plain strings still work, including `${VAR}` and `$(command)`.
 
 ## Discover
 

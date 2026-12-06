@@ -358,6 +358,9 @@ fn set(
             "note: a stored Authorization header takes precedence over OAuth, so OAuth sign-in is not used for this server/profile"
         );
     }
+    if let Some(hint) = config_source_hint(opts, &sc, kind, name) {
+        eprintln!("{hint}");
+    }
     if sc.known && kind != Kind::Env {
         if let Some(entry) =
             crate::load_config_if_any(opts)?.and_then(|c| c.servers.get(&sc.server).cloned())
@@ -399,6 +402,66 @@ fn rows(store: &creds::Store, server: Option<&str>, profile: Option<&str>) -> Ve
     out
 }
 
+fn config_source_hint(opts: &ServerOpts, sc: &Scope, kind: Kind, name: &str) -> Option<String> {
+    let cfg = crate::load_config_if_any(opts).ok().flatten()?;
+    let entry = cfg.servers.get(&sc.server)?;
+    let specs = if kind == Kind::Env {
+        entry.env_specs(&sc.profile)
+    } else {
+        entry.header_specs(&sc.profile)
+    };
+    let spec = specs.iter().find(|(k, v)| {
+        let same = |a: &str, b: &str| {
+            if kind == Kind::Env {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        };
+        same(k, name)
+            || matches!(
+                v,
+                crate::config::ValueSpec::Sourced(src)
+                    if src.credential.as_deref().is_some_and(|c| same(c, name))
+            )
+    })?;
+    let crate::config::ValueSpec::Sourced(src) = spec.1 else {
+        return None;
+    };
+    let cred = src
+        .credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(spec.0);
+    let mut parts = vec![format!(
+        "note: [servers.{}] uses this as {} '{}' (store '{cred}' first",
+        sc.server,
+        if kind == Kind::Env { "env" } else { "header" },
+        spec.0
+    )];
+    if !src.env.is_empty() {
+        parts.push(format!(
+            ", then env {}",
+            src.env
+                .iter()
+                .map(|e| format!("${e}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ));
+    }
+    parts.push(")".into());
+    if let Some(fmt) = src.format.as_deref() {
+        parts.push(format!("; the value is then formatted as '{fmt}'"));
+        if kind == Kind::Bearer && fmt.to_ascii_lowercase().contains("bearer") {
+            parts.push(
+                "; store the raw token here (or use set-header) to avoid 'Bearer Bearer …'".into(),
+            );
+        }
+    }
+    Some(parts.concat())
+}
+
 fn list(
     opts: &ServerOpts,
     path: &std::path::Path,
@@ -413,25 +476,92 @@ fn list(
     let store = creds::Store::load(path)?;
     let server = opts.server.as_deref().or(opts.http.as_deref());
     let profile = explicit_profile(opts)?;
-    let list = rows(&store, server, profile.as_deref());
+    let mut list = rows(&store, server, profile.as_deref());
+    // When a server is selected, also show how config-sourced entries resolve (never values).
+    if opts.server.is_some() || opts.http.is_some() {
+        for src in crate::probe_sources(opts) {
+            let already = list.iter().any(|r| {
+                r["type"] == src.kind
+                    && r["name"].as_str().is_some_and(|n| {
+                        if src.kind == "header" {
+                            n.eq_ignore_ascii_case(&src.name)
+                        } else {
+                            n == src.name
+                        }
+                    })
+                    && r["profile"].as_str()
+                        == Some(if profile.is_some() {
+                            // rows already filtered
+                            r["profile"].as_str().unwrap_or_default()
+                        } else {
+                            r["profile"].as_str().unwrap_or_default()
+                        })
+            });
+            // Match profile + name + type against existing store rows; annotate or append.
+            let mut found = false;
+            for r in list.iter_mut() {
+                let same_name = r["name"].as_str().is_some_and(|n| {
+                    if src.kind == "header" {
+                        n.eq_ignore_ascii_case(&src.name)
+                    } else {
+                        n == src.name
+                    }
+                });
+                let same_ty = r["type"].as_str() == Some(src.kind);
+                if same_name && same_ty {
+                    r["source"] = src.source.into();
+                    r["credential"] = src.credential.clone().into();
+                    if let Some(e) = &src.env {
+                        r["env"] = e.clone().into();
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                let mut v = src.to_value();
+                v["server"] = server.unwrap_or("").into();
+                v["profile"] = explicit_profile(opts)?
+                    .unwrap_or_else(|| {
+                        // resolve_profile default when a named server is selected
+                        crate::creds::DEFAULT_PROFILE.to_string()
+                    })
+                    .into();
+                // Don't invent a fingerprint for env/default/missing values.
+                list.push(v);
+            }
+            let _ = already;
+        }
+    } else {
+        for r in list.iter_mut() {
+            if r.get("source").is_none() {
+                r["source"] = "store".into();
+            }
+        }
+    }
     let value = Value::Array(list.clone());
     emit(format, jq, &value, || {
         if list.is_empty() {
-            return "No stored headers or environment variables.\n".to_string();
+            return "No stored headers or environment variables, and no sourced entries in the config.\n".to_string();
         }
-        let g = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+        let g = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let mut out = format!(
-            "{:<20} {:<10} {:<7} {:<24} {:<11} {}\n",
-            "SERVER", "PROFILE", "TYPE", "NAME", "FINGERPRINT", "UPDATED"
+            "{:<20} {:<10} {:<7} {:<24} {:<11} {:<16} {}\n",
+            "SERVER", "PROFILE", "TYPE", "NAME", "FINGERPRINT", "SOURCE", "UPDATED"
         );
         for r in &list {
+            let source = match (g(r, "source").as_str(), g(r, "env").as_str()) {
+                ("env", e) if !e.is_empty() => format!("env ${e}"),
+                ("", _) => "store".into(),
+                (s, _) => s.to_string(),
+            };
             out.push_str(&format!(
-                "{:<20} {:<10} {:<7} {:<24} {:<11} {}\n",
+                "{:<20} {:<10} {:<7} {:<24} {:<11} {:<16} {}\n",
                 g(r, "server"),
                 g(r, "profile"),
                 g(r, "type"),
                 g(r, "name"),
                 g(r, "fingerprint"),
+                source,
                 g(r, "updated_at")
             ));
         }
@@ -572,6 +702,32 @@ pub fn render_stored_line(v: &Value) -> String {
 }
 
 /// Text for a row built by [`status_rows`].
+pub fn render_sources(v: &Value) -> String {
+    let Some(arr) = v.get("credential_sources").and_then(Value::as_array) else {
+        return String::new();
+    };
+    if arr.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("  sourced:\n");
+    for s in arr {
+        let typ = s.get("type").and_then(Value::as_str).unwrap_or("?");
+        let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
+        let source = s.get("source").and_then(Value::as_str).unwrap_or("?");
+        let extra = match (source, s.get("env").and_then(Value::as_str)) {
+            ("env", Some(e)) => format!(" (${e})"),
+            ("store", _) => s
+                .get("credential")
+                .and_then(Value::as_str)
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        out.push_str(&format!("    {typ} {name}: {source}{extra}\n"));
+    }
+    out
+}
+
 pub fn render_status_row(v: &Value) -> String {
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?");
     format!(

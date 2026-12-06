@@ -79,6 +79,19 @@ run auth status -s everything-http
 run -s everything-http call echo --arg message="sent with a stored header"
 run creds set-header X-Api-Key -s everything-http --value nope
 run creds rm -s everything-http --all-profiles
+
+# Store first, then env fallback (sourced header in servers.toml).
+printf '[servers.everything-http]\nhttp = "%s"\nheaders = { Authorization = { credential = "token", env = "SMOKE_TOKEN", format = "Bearer {}" } }\n' "$URL" > "$MCP2CLI_CONFIG"
+echo '$ mcp2cli -s everything-http tools   # required sourced header missing'
+"$BIN" -s everything-http tools 2>&1 | sed 's/^/  /' || true
+echo
+export SMOKE_TOKEN='smoke-env-token'
+run -s everything-http call echo --arg message="via env fallback"
+unset SMOKE_TOKEN
+printf 'raw-token\n' | "$BIN" creds set-header token -s everything-http --stdin >/dev/null
+run -s everything-http info -o json --jq '{sources: .credentialSources}'
+run creds list -s everything-http
+run creds rm -s everything-http --all-profiles
 rm -rf "$CRED_DIR"
 unset DEMO_API_KEY MCP2CLI_CONFIG MCP2CLI_CREDENTIALS
 rm -rf "$MCP2CLI_STATE_DIR"

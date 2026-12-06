@@ -687,3 +687,260 @@ fn stored_env_reaches_stdio_servers() {
     let o = env.run(&["creds", "unset-env", "API_TOKEN", "-s", "local"]);
     assert!(o.status.success(), "{}", both(&o));
 }
+
+fn sourced_config(url: &str) -> String {
+    format!(
+        r#"
+[servers.remote]
+http = "{url}"
+headers = {{ Authorization = {{ credential = "token", env = ["REMOTE_TOKEN", "ALT_TOKEN"], format = "Bearer {{}}" }}, "X-Optional" = {{ env = "OPTIONAL_KEY", required = false }}, "X-Extra-Store" = "from-config" }}
+
+[servers.remote.profiles.work]
+headers = {{ Authorization = {{ credential = "token", env = "WORK_TOKEN", format = "Bearer {{}}" }} }}
+
+[servers.local]
+command = "{mock}"
+env = {{ MOCK_REPORT_ENV = "API_TOKEN", API_TOKEN = {{ credential = "API_TOKEN", env = "LOCAL_TOKEN" }} }}
+"#,
+        url = url,
+        mock = mock_server_path().display()
+    )
+}
+
+#[test]
+fn sourced_store_wins_then_env_fallback_and_optional() {
+    let (url, seen) = spawn_http_mock();
+    let env = Env::new("sourced", &sourced_config(&url));
+    const STORE: &str = "s3cret-store-aa11";
+    const ENVV: &str = "s3cret-env-bb22";
+    const WORK: &str = "s3cret-work-cc33";
+
+    // Nothing stored, no env: required header fails, names only.
+    let o = env.run(&["-s", "remote", "tools"]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        err(&o).contains("REMOTE_TOKEN") && err(&o).contains("token"),
+        "{}",
+        err(&o)
+    );
+    assert!(!both(&o).contains(STORE) && !both(&o).contains(ENVV));
+
+    // Env fallback (second var), formatted as Bearer.
+    seen.lock().unwrap().clear();
+    let o = env
+        .cmd(&["-s", "remote", "tools"])
+        .env("ALT_TOKEN", ENVV)
+        .env_remove("REMOTE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let (n, total) = count_with(
+        &seen,
+        &format!("authorization: bearer {}", ENVV.to_ascii_lowercase()),
+    );
+    assert!(
+        total > 0 && n == total,
+        "env fallback with format: {n}/{total}"
+    );
+    assert_eq!(count_with(&seen, "x-optional:").0, 0, "optional omitted");
+
+    // Store wins over env, and set-header hint mentions the config entry.
+    let o = env.set(&["set-header", "token", "-s", "remote"], STORE);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(
+        err(&o).contains("store 'token' first") && err(&o).contains("REMOTE_TOKEN"),
+        "{}",
+        err(&o)
+    );
+    seen.lock().unwrap().clear();
+    let o = env
+        .cmd(&["-s", "remote", "tools"])
+        .env("REMOTE_TOKEN", ENVV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let (n, total) = count_with(
+        &seen,
+        &format!("authorization: bearer {}", STORE.to_ascii_lowercase()),
+    );
+    assert!(total > 0 && n == total, "store wins: {n}/{total}");
+    assert_eq!(
+        count_with(
+            &seen,
+            &format!("authorization: bearer {}", ENVV.to_ascii_lowercase())
+        )
+        .0,
+        0
+    );
+    // Auto-applied stored headers that are not sourced still work; the sourced
+    // Authorization is not also sent raw (would be missing the Bearer prefix).
+    assert_eq!(
+        count_with(
+            &seen,
+            &format!("authorization: {}", STORE.to_ascii_lowercase())
+        )
+        .0,
+        0
+    );
+
+    // Profile overlay uses WORK_TOKEN, not REMOTE_TOKEN, and its own store slot.
+    seen.lock().unwrap().clear();
+    let o = env
+        .cmd(&["-s", "remote", "--profile", "work", "tools"])
+        .env("WORK_TOKEN", WORK)
+        .env("REMOTE_TOKEN", ENVV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let (n, total) = count_with(
+        &seen,
+        &format!("authorization: bearer {}", WORK.to_ascii_lowercase()),
+    );
+    assert!(total > 0 && n == total, "work profile env: {n}/{total}");
+
+    // CLI --header still wins.
+    seen.lock().unwrap().clear();
+    let o = env.run(&[
+        "-s",
+        "remote",
+        "--header",
+        "Authorization: Bearer cli-wins",
+        "tools",
+    ]);
+    assert!(o.status.success(), "{}", both(&o));
+    assert_eq!(
+        count_with(&seen, "authorization: bearer cli-wins").0,
+        seen.lock().unwrap().len()
+    );
+
+    // Optional present when the env is set.
+    seen.lock().unwrap().clear();
+    let o = env
+        .cmd(&["-s", "remote", "tools"])
+        .env("OPTIONAL_KEY", "opt-1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(count_with(&seen, "x-optional: opt-1").0 > 0);
+
+    // info / auth status / creds list show source, never values.
+    let o = env
+        .cmd(&["-s", "remote", "info", "-o", "json"])
+        .env_remove("REMOTE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    let sources = v["credentialSources"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["name"] == "Authorization" && s["source"] == "store"),
+        "{v}"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["name"] == "X-Optional" && s["source"] == "missing"),
+        "{v}"
+    );
+    let dump = format!("{v}");
+    assert!(
+        !dump.contains(STORE) && !dump.contains(ENVV) && !dump.contains(WORK),
+        "{dump}"
+    );
+
+    let o = env.run(&["auth", "status", "-s", "remote", "-o", "json"]);
+    let text = both(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.contains("credential_sources") || text.contains("store"),
+        "{text}"
+    );
+    assert!(!text.contains(STORE));
+
+    let o = env.run(&["creds", "list", "-s", "remote"]);
+    assert!(
+        out(&o).contains("store") && !both(&o).contains(STORE),
+        "{}",
+        both(&o)
+    );
+}
+
+#[test]
+fn sourced_env_stdio_and_background_job_fallback() {
+    let (url, seen) = spawn_http_mock();
+    let env = Env::new("srcbg", &sourced_config(&url));
+    const ENVV: &str = "s3cret-bg-env-dd44";
+    const LOCAL: &str = "s3cret-local-ee55";
+
+    // Background job: no store, env is set on the launcher and inherited by the worker.
+    let o = env
+        .cmd(&["-s", "remote", "--bg", "tools", "-o", "json"])
+        .env("REMOTE_TOKEN", ENVV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let id = serde_json::from_str::<Value>(&out(&o)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = env.run(&["jobs", "result", &id, "--wait", "--timeout", "30"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let (n, total) = count_with(
+        &seen,
+        &format!("authorization: bearer {}", ENVV.to_ascii_lowercase()),
+    );
+    assert!(
+        total > 0 && n == total,
+        "worker used env fallback: {n}/{total}"
+    );
+
+    let mut transcript = both(&o);
+    transcript.push_str(&out(&env.run(&["jobs", "status", &id, "-o", "json"])));
+    transcript.push_str(&out(&env.run(&["jobs", "logs", &id])));
+    let job_dir = env.dir.join("state").join("jobs").join(&id);
+    for entry in std::fs::read_dir(&job_dir).unwrap().flatten() {
+        transcript.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(!transcript.contains(ENVV), "secret leaked:\n{transcript}");
+
+    // Stdio: store-then-env for API_TOKEN.
+    let log = env.dir.join("mock.log");
+    let o = env
+        .cmd(&["-s", "local", "tools", "--jq", "length"])
+        .env("MOCK_LOG", &log)
+        .env_remove("LOCAL_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "required env missing: {}",
+        both(&o)
+    );
+    assert!(
+        err(&o).contains("LOCAL_TOKEN") && err(&o).contains("API_TOKEN"),
+        "{}",
+        err(&o)
+    );
+    assert!(!both(&o).contains(LOCAL));
+
+    let _ = std::fs::remove_file(&log);
+    let o = env
+        .cmd(&["-s", "local", "tools", "--jq", "length"])
+        .env("MOCK_LOG", &log)
+        .env("LOCAL_TOKEN", LOCAL)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", both(&o));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains(&format!("env API_TOKEN={LOCAL}")),
+        "{logged}"
+    );
+    assert!(!out(&o).contains(LOCAL));
+}

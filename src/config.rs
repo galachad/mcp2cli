@@ -65,13 +65,420 @@ impl OAuthEntry {
     }
 }
 
-/// Per-profile overrides of a server's `oauth` and `headers`.
+/// A header or env value in `servers.toml`: a literal string, or a source that
+/// reads the internal credentials store first and then falls back to the environment.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ValueSpec {
+    /// A literal, expanded with `${VAR}` / `$(command)` like other config strings.
+    Literal(String),
+    /// Store first, then env var(s), then `default`; error or omit if nothing is found.
+    Sourced(SourceSpec),
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `Authorization = { credential = "Authorization", env = "REMOTE_TOKEN", format = "Bearer {}" }`
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSpec {
+    /// Name in the credentials store. Defaults to the header or env var name.
+    pub credential: Option<String>,
+    /// Fallback environment variable, or a list tried in order.
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub env: Vec<String>,
+    /// Optional template with a `{}` placeholder, e.g. `"Bearer {}"`. Applied to the
+    /// raw value from the store, an env var, or `default`.
+    pub format: Option<String>,
+    /// Last-resort literal (expanded like other config strings) if the store and env are empty.
+    pub default: Option<String>,
+    /// When nothing is found: error (the default) or omit this header/env (`required = false`).
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
+impl Default for SourceSpec {
+    fn default() -> Self {
+        Self {
+            credential: None,
+            env: Vec::new(),
+            format: None,
+            default: None,
+            required: true,
+        }
+    }
+}
+
+fn string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or a list of strings")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(if v.is_empty() {
+                Vec::new()
+            } else {
+                vec![v.to_string()]
+            })
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(s) = seq.next_element()? {
+                out.push(s);
+            }
+            Ok(out)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+/// How a sourced header or env var was resolved (never includes the value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSource {
+    /// `"header"` or `"env"`.
+    pub kind: &'static str,
+    pub name: String,
+    /// Store key that was consulted (defaults to `name`).
+    pub credential: String,
+    /// `"store"`, `"env"`, `"default"`, or `"missing"`.
+    pub source: &'static str,
+    /// The environment variable that supplied the value, when `source == "env"`.
+    pub env: Option<String>,
+    pub required: bool,
+    /// True when a `format` template was applied.
+    pub formatted: bool,
+}
+
+impl ResolvedSource {
+    pub fn to_value(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert("type".into(), self.kind.into());
+        m.insert("name".into(), self.name.clone().into());
+        m.insert("credential".into(), self.credential.clone().into());
+        m.insert("source".into(), self.source.into());
+        if let Some(e) = &self.env {
+            m.insert("env".into(), e.clone().into());
+        }
+        m.insert("required".into(), self.required.into());
+        m.insert("formatted".into(), self.formatted.into());
+        serde_json::Value::Object(m)
+    }
+}
+
+/// `"header"` or `"env"`: used in error messages and [`ResolvedSource::kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairKind {
+    Header,
+    Env,
+}
+
+impl PairKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PairKind::Header => "header",
+            PairKind::Env => "env",
+        }
+    }
+    fn store_label(self) -> &'static str {
+        match self {
+            PairKind::Header => "stored header",
+            PairKind::Env => "stored environment variable",
+        }
+    }
+}
+
+/// When `true`, missing required values become `source = "missing"` instead of an error
+/// (for `creds list` / `auth status`, which must not fail a lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveMode {
+    Strict,
+    Probe,
+}
+
+/// Store and environment lookups used while resolving sourced credentials.
+/// Pairs to send, plus a source row for every sourced config entry (never values).
+pub type ResolvedPairs = (Vec<(String, String)>, Vec<ResolvedSource>);
+
+pub struct Lookups<'a> {
+    pub store_header: &'a dyn Fn(&str) -> Option<String>,
+    pub store_env: &'a dyn Fn(&str) -> Option<String>,
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Lookups<'static> {
+    /// No stored secrets; process environment only (used by [`ServerEntry::to_target_for`]).
+    pub fn env_only() -> Self {
+        Lookups {
+            store_header: &none_store,
+            store_env: &none_store,
+            env: &os_env,
+        }
+    }
+}
+
+fn none_store(_: &str) -> Option<String> {
+    None
+}
+
+fn os_env(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+fn cred_name(spec: &SourceSpec, name: &str) -> String {
+    spec.credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn apply_format(fmt: &str, raw: &str) -> Result<String> {
+    if !fmt.contains("{}") {
+        bail!("`format` must contain {{}} as the placeholder for the value");
+    }
+    Ok(fmt.replacen("{}", raw, 1))
+}
+
+fn looks_double_bearer(s: &str) -> bool {
+    let t = s.trim_start();
+    t.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        && t.get(7..).map(str::trim_start).is_some_and(|r| {
+            r.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        })
+}
+
+fn env_fallback(
+    names: &[String],
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    for n in names {
+        let n = n.trim();
+        if n.is_empty() {
+            continue;
+        }
+        if let Some(v) = get(n) {
+            if !v.is_empty() {
+                return Some((n.to_string(), v));
+            }
+        }
+    }
+    None
+}
+
+fn missing_message(
+    kind: PairKind,
+    name: &str,
+    server: &str,
+    profile: &str,
+    cred: &str,
+    envs: &[String],
+) -> String {
+    let prof = if crate::creds::is_default_profile(profile) {
+        "default profile".to_string()
+    } else {
+        format!("profile {profile}")
+    };
+    let env_part = {
+        let names: Vec<&str> = envs
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match names.as_slice() {
+            [] => String::new(),
+            [one] => format!(", and environment variable '{one}' is not set"),
+            many => format!(
+                ", and environment variables {} are not set",
+                many.iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    };
+    format!(
+        "no value for {} '{name}' of server '{server}' ({prof}): nothing stored as {label} '{cred}'{env_part}",
+        kind.as_str(),
+        label = kind.store_label(),
+    )
+}
+
+/// Resolve a map of header or env specs. Omitted optional entries appear in `sources`
+/// with `source = "missing"` but are left out of the returned pairs.
+///
+/// Values never appear in errors. `store_get` looks up a raw stored secret by credential
+/// name; `env_get` looks up a process environment variable.
+pub fn resolve_map(
+    specs: &BTreeMap<String, ValueSpec>,
+    kind: PairKind,
+    server: &str,
+    profile: &str,
+    lookups: &Lookups<'_>,
+    mode: ResolveMode,
+) -> Result<ResolvedPairs> {
+    let mut pairs = Vec::new();
+    let mut sources = Vec::new();
+    for (name, spec) in specs {
+        match spec {
+            ValueSpec::Literal(raw) => match expand_env(raw) {
+                Ok(value) => pairs.push((name.clone(), value)),
+                Err(_) if mode == ResolveMode::Probe => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("{} '{name}'", kind.as_str()));
+                }
+            },
+            ValueSpec::Sourced(src) => {
+                let (value, row) =
+                    resolve_sourced(name, src, kind, server, profile, lookups, mode)?;
+                if row.source != "missing" {
+                    let value = if kind == PairKind::Header {
+                        value.trim().to_string()
+                    } else {
+                        value
+                    };
+                    pairs.push((name.clone(), value));
+                }
+                sources.push(row);
+            }
+        }
+    }
+    Ok((pairs, sources))
+}
+
+fn resolve_sourced(
+    name: &str,
+    src: &SourceSpec,
+    kind: PairKind,
+    server: &str,
+    profile: &str,
+    lookups: &Lookups<'_>,
+    mode: ResolveMode,
+) -> Result<(String, ResolvedSource)> {
+    let store_get = match kind {
+        PairKind::Header => lookups.store_header,
+        PairKind::Env => lookups.store_env,
+    };
+    let cred = cred_name(src, name);
+    let picked = if let Some(v) = store_get(&cred).filter(|v| !v.is_empty()) {
+        Some(("store", v, None))
+    } else if let Some((e, v)) = env_fallback(&src.env, lookups.env) {
+        Some(("env", v, Some(e)))
+    } else if let Some(d) = src.default.as_deref() {
+        match expand_env(d) {
+            Ok(v) if !v.is_empty() => Some(("default", v, None)),
+            Ok(_) => None,
+            Err(_) if mode == ResolveMode::Probe => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "default for {} '{name}' of server '{server}'",
+                        kind.as_str()
+                    )
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    let meta = |source: &'static str, env: Option<String>, formatted: bool| ResolvedSource {
+        kind: kind.as_str(),
+        name: name.to_string(),
+        credential: cred.clone(),
+        source,
+        env,
+        required: src.required,
+        formatted,
+    };
+
+    let Some((source, raw, env_used)) = picked else {
+        if mode == ResolveMode::Probe || !src.required {
+            return Ok((String::new(), meta("missing", None, false)));
+        }
+        bail!(
+            "{}",
+            missing_message(kind, name, server, profile, &cred, &src.env)
+        );
+    };
+
+    let formatted = src.format.is_some();
+    let value = if let Some(fmt) = src.format.as_deref() {
+        apply_format(fmt, &raw).with_context(|| {
+            format!("format for {} '{name}' of server '{server}'", kind.as_str())
+        })?
+    } else {
+        raw
+    };
+    if formatted && looks_double_bearer(&value) {
+        eprintln!(
+            "warning: {} '{name}' of server '{server}' looks like 'Bearer' was applied twice; store the raw token (not `creds set-bearer`) when the config uses format = \"Bearer {{}}\"",
+            kind.as_str()
+        );
+    }
+    if kind == PairKind::Header {
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            bail!("'{name}' is not a valid HTTP header name");
+        }
+        if reqwest::header::HeaderValue::from_str(&value).is_err() {
+            bail!(
+                "header '{name}' of server '{server}' is not a valid HTTP header value (visible ASCII only, no newlines)"
+            );
+        }
+    }
+    Ok((value, meta(source, env_used, formatted)))
+}
+
+/// Overlay `over` on `base`. Header names match case-insensitively; env names exactly.
+pub fn merge_specs(
+    mut base: BTreeMap<String, ValueSpec>,
+    over: BTreeMap<String, ValueSpec>,
+    case_insensitive: bool,
+) -> BTreeMap<String, ValueSpec> {
+    for (k, v) in over {
+        if case_insensitive {
+            let drop: Vec<String> = base
+                .keys()
+                .filter(|b| b.eq_ignore_ascii_case(&k))
+                .cloned()
+                .collect();
+            for d in drop {
+                base.remove(&d);
+            }
+        }
+        base.insert(k, v);
+    }
+    base
+}
+
+/// Per-profile overrides of a server's `oauth`, `headers` and `env`.
 #[derive(Debug, Deserialize, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEntry {
     pub oauth: Option<OAuthEntry>,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, ValueSpec>,
+    /// Env-var overrides (typically for stdio servers).
+    #[serde(default)]
+    pub env: BTreeMap<String, ValueSpec>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -83,11 +490,11 @@ pub struct ServerEntry {
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, ValueSpec>,
     /// URL of a Streamable HTTP endpoint.
     pub http: Option<String>,
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, ValueSpec>,
     /// Optional per-server output format, overriding the top-level `output`.
     pub output: Option<String>,
     /// OAuth overrides (HTTP servers only).
@@ -385,79 +792,185 @@ impl ServerEntry {
 
     /// Resolve this server, applying `[profiles.<profile>]` overlays and the given
     /// file-level `interactive` default (server-level `interactive` wins).
+    ///
+    /// Sourced headers/env consult the process environment only (no credentials store).
+    /// Prefer [`ServerEntry::connect`] when a store is available.
     pub fn to_target_for(&self, profile: &str, file_interactive: Option<bool>) -> Result<Target> {
+        Ok(self
+            .connect(
+                "server",
+                profile,
+                file_interactive,
+                Lookups::env_only(),
+                ResolveMode::Strict,
+            )?
+            .0)
+    }
+
+    /// Headers after applying `[profiles.<profile>]` (profile keys replace, case-insensitive).
+    pub fn header_specs(&self, profile: &str) -> BTreeMap<String, ValueSpec> {
+        let over = self
+            .profiles
+            .get(profile)
+            .map(|p| p.headers.clone())
+            .unwrap_or_default();
+        merge_specs(self.headers.clone(), over, true)
+    }
+
+    /// Env vars after applying `[profiles.<profile>]` (profile keys replace exactly).
+    pub fn env_specs(&self, profile: &str) -> BTreeMap<String, ValueSpec> {
+        let over = self
+            .profiles
+            .get(profile)
+            .map(|p| p.env.clone())
+            .unwrap_or_default();
+        merge_specs(self.env.clone(), over, false)
+    }
+
+    /// Resolve this server, including sourced credentials (store then env).
+    ///
+    /// `store_header` / `store_env` look up raw secrets by credential name.
+    /// `env_get` looks up process environment variables (background workers inherit them).
+    pub fn connect(
+        &self,
+        server: &str,
+        profile: &str,
+        file_interactive: Option<bool>,
+        lookups: Lookups<'_>,
+        mode: ResolveMode,
+    ) -> Result<(Target, Vec<ResolvedSource>)> {
         if self.http.is_none() {
             if self.oauth.is_some() {
                 bail!("`oauth` is only valid for `http` servers");
             }
-            if self.profile.is_some() || !self.profiles.is_empty() {
-                bail!("`profile` / `profiles` are only valid for `http` servers");
+            if self
+                .profiles
+                .values()
+                .any(|p| p.oauth.is_some() || !p.headers.is_empty())
+            {
+                bail!(
+                    "`profiles.*.oauth` / `profiles.*.headers` are only valid for `http` servers"
+                );
             }
         }
+        if self.http.is_some() && self.profiles.values().any(|p| !p.env.is_empty()) {
+            // Allowed in the file but unused; keep a clear error so a typo is obvious.
+            bail!("`profiles.*.env` is only valid for stdio servers");
+        }
         match (&self.stdio, &self.command, &self.http) {
-            (Some(cmd), None, None) => {
-                let mut parts = shell_words::split(&expand_env(cmd)?)
-                    .map_err(|e| anyhow!("bad stdio command: {e}"))?;
-                if parts.is_empty() {
-                    bail!("empty stdio command");
-                }
-                let program = parts.remove(0);
-                Ok(Target::Stdio {
-                    program,
-                    args: parts,
-                    env: self.env_pairs()?,
-                })
-            }
-            (None, Some(program), None) => Ok(Target::Stdio {
-                program: expand_env(program)?,
-                args: self
+            (Some(cmd), None, None) => self.stdio_from_cmd(cmd, server, profile, lookups, mode),
+            (None, Some(program), None) => {
+                let args = self
                     .args
                     .iter()
                     .map(|a| expand_env(a))
-                    .collect::<Result<_>>()?,
-                env: self.env_pairs()?,
-            }),
+                    .collect::<Result<_>>()?;
+                self.stdio_resolved(expand_env(program)?, args, server, profile, lookups, mode)
+            }
             (None, None, Some(url)) => {
                 let overlay = self.profiles.get(profile);
-                let mut header_map = self.headers.clone();
-                if let Some(p) = overlay {
-                    header_map.extend(p.headers.clone());
-                }
                 let mut oauth = self.oauth.clone().unwrap_or_default();
                 if let Some(over) = overlay.and_then(|p| p.oauth.as_ref()) {
                     oauth = oauth.merged_with(over);
                 }
-                Ok(Target::Http {
-                    url: expand_env(url).context("http")?,
-                    headers: header_map
-                        .iter()
-                        .map(|(k, v)| {
-                            Ok((
-                                k.clone(),
-                                expand_env(v).with_context(|| format!("header '{k}'"))?,
-                            ))
-                        })
-                        .collect::<Result<_>>()?,
-                    oauth,
-                    profile: profile.to_string(),
-                    interactive: self.interactive.or(file_interactive),
-                })
+                let (headers, sources) = resolve_map(
+                    &self.header_specs(profile),
+                    PairKind::Header,
+                    server,
+                    profile,
+                    &lookups,
+                    mode,
+                )?;
+                Ok((
+                    Target::Http {
+                        url: expand_env(url).context("http")?,
+                        headers,
+                        oauth,
+                        profile: profile.to_string(),
+                        interactive: self.interactive.or(file_interactive),
+                    },
+                    sources,
+                ))
             }
             _ => bail!("a server needs exactly one of `stdio`, `command` or `http`"),
         }
     }
 
-    fn env_pairs(&self) -> Result<Vec<(String, String)>> {
-        self.env
-            .iter()
-            .map(|(k, v)| {
-                Ok((
-                    k.clone(),
-                    expand_env(v).with_context(|| format!("env '{k}'"))?,
-                ))
-            })
-            .collect()
+    fn stdio_from_cmd(
+        &self,
+        cmd: &str,
+        server: &str,
+        profile: &str,
+        lookups: Lookups<'_>,
+        mode: ResolveMode,
+    ) -> Result<(Target, Vec<ResolvedSource>)> {
+        let mut parts =
+            shell_words::split(&expand_env(cmd)?).map_err(|e| anyhow!("bad stdio command: {e}"))?;
+        if parts.is_empty() {
+            bail!("empty stdio command");
+        }
+        let program = parts.remove(0);
+        self.stdio_resolved(program, parts, server, profile, lookups, mode)
     }
+
+    fn stdio_resolved(
+        &self,
+        program: String,
+        args: Vec<String>,
+        server: &str,
+        profile: &str,
+        lookups: Lookups<'_>,
+        mode: ResolveMode,
+    ) -> Result<(Target, Vec<ResolvedSource>)> {
+        let (env, sources) = resolve_map(
+            &self.env_specs(profile),
+            PairKind::Env,
+            server,
+            profile,
+            &lookups,
+            mode,
+        )?;
+        Ok((Target::Stdio { program, args, env }, sources))
+    }
+}
+
+/// Look up a stored HTTP header (case-insensitive) or env var (exact name).
+pub fn store_header_lookup(
+    store: &crate::creds::StaticCreds,
+) -> impl Fn(&str) -> Option<String> + '_ {
+    |name| {
+        store
+            .headers
+            .get(&name.to_ascii_lowercase())
+            .map(|v| v.value.clone())
+    }
+}
+
+pub fn store_env_lookup(store: &crate::creds::StaticCreds) -> impl Fn(&str) -> Option<String> + '_ {
+    |name| store.env.get(name).map(|v| v.value.clone())
+}
+
+/// Filter auto-applied stored credentials so names already declared as sourced
+/// in the config are not sent twice (and so a `format` is not overwritten).
+pub fn without_sourced(
+    stored: Vec<(String, String)>,
+    sources: &[ResolvedSource],
+    kind: PairKind,
+) -> Vec<(String, String)> {
+    let ci = kind == PairKind::Header;
+    stored
+        .into_iter()
+        .filter(|(n, _)| {
+            !sources.iter().any(|s| {
+                s.kind == kind.as_str()
+                    && if ci {
+                        s.name.eq_ignore_ascii_case(n)
+                    } else {
+                        s.name == *n
+                    }
+            })
+        })
+        .collect()
 }
 
 /// Parse `--stdio "cmd args"`.
@@ -869,5 +1382,336 @@ interactive = true
         assert!(!resolve_interactive(false, None, None, false));
         assert!(resolve_interactive(false, Some(""), None, true));
         assert!(resolve_interactive(false, Some("TRUE"), None, true)); // unknown: fall through
+    }
+
+    fn store<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(k))
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+    fn envl<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+    fn lu<'a>(
+        st: &'a impl Fn(&str) -> Option<String>,
+        ev: &'a impl Fn(&str) -> Option<String>,
+    ) -> Lookups<'a> {
+        Lookups {
+            store_header: st,
+            store_env: st,
+            env: ev,
+        }
+    }
+
+    #[test]
+    fn parses_sourced_headers_and_env() {
+        let cfg = parse(
+            r#"
+[servers.remote]
+http = "https://example.com/mcp"
+headers = { Authorization = { credential = "token", env = "REMOTE_TOKEN", format = "Bearer {}" }, "X-Api-Key" = { env = ["REMOTE_KEY", "ALT_KEY"], required = false } }
+
+[servers.github]
+command = "gh-mcp"
+env = { GITHUB_TOKEN = { credential = "GITHUB_TOKEN", env = "GH_TOKEN" } }
+
+[servers.github.profiles.work]
+env = { GITHUB_TOKEN = { env = "WORK_GH_TOKEN", required = true } }
+"#,
+        )
+        .unwrap();
+        let auth = &cfg.servers["remote"].headers["Authorization"];
+        match auth {
+            ValueSpec::Sourced(s) => {
+                assert_eq!(s.credential.as_deref(), Some("token"));
+                assert_eq!(s.env, ["REMOTE_TOKEN"]);
+                assert_eq!(s.format.as_deref(), Some("Bearer {}"));
+                assert!(s.required);
+            }
+            v => panic!("unexpected {v:?}"),
+        }
+        match &cfg.servers["remote"].headers["X-Api-Key"] {
+            ValueSpec::Sourced(s) => {
+                assert_eq!(s.env, ["REMOTE_KEY", "ALT_KEY"]);
+                assert!(!s.required);
+                assert!(s.credential.is_none());
+            }
+            v => panic!("unexpected {v:?}"),
+        }
+        assert!(matches!(
+            cfg.servers["github"].env["GITHUB_TOKEN"],
+            ValueSpec::Sourced(_)
+        ));
+        assert_eq!(
+            cfg.servers["github"].env_specs("work")["GITHUB_TOKEN"],
+            ValueSpec::Sourced(SourceSpec {
+                env: vec!["WORK_GH_TOKEN".into()],
+                required: true,
+                ..Default::default()
+            })
+        );
+        // typo in a sourced table is rejected
+        assert!(parse("[servers.x]\nhttp = \"u\"\nheaders = { A = { envs = \"X\" } }").is_err());
+    }
+
+    #[test]
+    fn sourced_resolution_store_then_env_then_default() {
+        let none = envl(&[]);
+        let specs: BTreeMap<String, ValueSpec> = toml::from_str(
+            r#"
+Authorization = { credential = "token", env = ["REMOTE_TOKEN", "ALT"], format = "Bearer {}" }
+"#,
+        )
+        .unwrap();
+        let st = store(&[("token", "s3cret")]);
+        let (pairs, src) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "remote",
+            "default",
+            &lu(&st, &none),
+            ResolveMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(pairs, [("Authorization".into(), "Bearer s3cret".into())]);
+        assert_eq!(src[0].source, "store");
+        assert!(src[0].formatted);
+        // store wins over env
+        let ev = envl(&[("REMOTE_TOKEN", "from-env")]);
+        let (pairs, src) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "remote",
+            "default",
+            &lu(&st, &ev),
+            ResolveMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(pairs[0].1, "Bearer s3cret");
+        assert_eq!(src[0].source, "store");
+        // env fallback, second var, and the value is not in the error of a later miss
+        let ev = envl(&[("ALT", "alt-token")]);
+        let (pairs, src) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "remote",
+            "work",
+            &lu(&none, &ev),
+            ResolveMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(pairs[0].1, "Bearer alt-token");
+        assert_eq!(src[0].source, "env");
+        assert_eq!(src[0].env.as_deref(), Some("ALT"));
+        assert_eq!(src[0].credential, "token");
+
+        let err = resolve_map(
+            &specs,
+            PairKind::Header,
+            "remote",
+            "work",
+            &lu(&none, &none),
+            ResolveMode::Strict,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("REMOTE_TOKEN") && msg.contains("ALT") && msg.contains("work"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("token") && !msg.contains("s3cret") && !msg.contains("alt-token"),
+            "{msg}"
+        );
+        // Probe does not fail
+        let (pairs, src) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "remote",
+            "default",
+            &lu(&none, &none),
+            ResolveMode::Probe,
+        )
+        .unwrap();
+        assert!(pairs.is_empty());
+        assert_eq!(src[0].source, "missing");
+        assert!(src[0].required);
+    }
+
+    #[test]
+    fn sourced_optional_and_default() {
+        let specs: BTreeMap<String, ValueSpec> = toml::from_str(
+            r#"
+Optional = { env = "MAYBE", required = false }
+WithDefault = { env = "NOPE", default = "public" }
+"#,
+        )
+        .unwrap();
+        let none = envl(&[]);
+        let (pairs, src) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "r",
+            "default",
+            &lu(&none, &none),
+            ResolveMode::Strict,
+        )
+        .unwrap();
+        let map: BTreeMap<_, _> = pairs.into_iter().collect();
+        assert!(!map.contains_key("Optional"));
+        assert_eq!(map["WithDefault"], "public");
+        assert_eq!(
+            src.iter().find(|s| s.name == "Optional").unwrap().source,
+            "missing"
+        );
+        assert_eq!(
+            src.iter().find(|s| s.name == "WithDefault").unwrap().source,
+            "default"
+        );
+        // empty env is treated as unset, next candidate / default applies
+        let ev = envl(&[("MAYBE", "")]);
+        let (pairs, _) = resolve_map(
+            &specs,
+            PairKind::Header,
+            "r",
+            "default",
+            &lu(&none, &ev),
+            ResolveMode::Strict,
+        )
+        .unwrap();
+        assert!(!pairs.iter().any(|(n, _)| n == "Optional"));
+    }
+
+    #[test]
+    fn connect_applies_sourced_env_with_profile_overlay() {
+        let cfg = parse(
+            r#"
+[servers.local]
+command = "prog"
+env = { TOKEN = { env = "BASE_TOK" }, DEBUG = "1" }
+[servers.local.profiles.work]
+env = { TOKEN = { env = "WORK_TOK" } }
+"#,
+        )
+        .unwrap();
+        let ev = envl(&[("BASE_TOK", "base"), ("WORK_TOK", "work")]);
+        let (t, src) = cfg.servers["local"]
+            .connect(
+                "local",
+                "default",
+                None,
+                lu(&none_store, &ev),
+                ResolveMode::Strict,
+            )
+            .unwrap();
+        match t {
+            Target::Stdio { env, .. } => {
+                let m: BTreeMap<_, _> = env.into_iter().collect();
+                assert_eq!(m["TOKEN"], "base");
+                assert_eq!(m["DEBUG"], "1");
+            }
+            t => panic!("{t:?}"),
+        }
+        assert_eq!(src[0].source, "env");
+        let (t, src) = cfg.servers["local"]
+            .connect(
+                "local",
+                "work",
+                None,
+                lu(&none_store, &ev),
+                ResolveMode::Strict,
+            )
+            .unwrap();
+        match t {
+            Target::Stdio { env, .. } => {
+                let m: BTreeMap<_, _> = env.into_iter().collect();
+                assert_eq!(m["TOKEN"], "work");
+            }
+            t => panic!("{t:?}"),
+        }
+        assert_eq!(
+            src.iter()
+                .find(|s| s.name == "TOKEN")
+                .unwrap()
+                .env
+                .as_deref(),
+            Some("WORK_TOK")
+        );
+        // profile oauth on a stdio server is still rejected
+        assert!(
+            parse("[servers.x]\nstdio = \"foo\"\n[servers.x.profiles.work]\noauth = { client_id = \"x\" }")
+                .unwrap()
+                .servers["x"]
+                .to_target()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn without_sourced_skips_declared_names() {
+        let stored = vec![
+            ("Authorization".into(), "Bearer stored".into()),
+            ("X-Extra".into(), "e".into()),
+        ];
+        let sources = vec![ResolvedSource {
+            kind: "header",
+            name: "authorization".into(),
+            credential: "token".into(),
+            source: "env",
+            env: Some("T".into()),
+            required: true,
+            formatted: true,
+        }];
+        let kept = without_sourced(stored, &sources, PairKind::Header);
+        assert_eq!(kept, [("X-Extra".into(), "e".into())]);
+    }
+
+    #[test]
+    fn format_and_errors_never_include_the_value() {
+        assert_eq!(apply_format("Bearer {}", "abc").unwrap(), "Bearer abc");
+        let err = apply_format("Bearer", "abc").unwrap_err().to_string();
+        assert!(err.contains("{}") && !err.contains("abc"), "{err}");
+        assert!(looks_double_bearer("Bearer Bearer x"));
+        assert!(!looks_double_bearer("Bearer x"));
+        let specs: BTreeMap<String, ValueSpec> =
+            toml::from_str(r#"Bad = { env = "T", format = "line\n{}" }"#).unwrap();
+        let ev = envl(&[("T", "secret-value")]);
+        let err = resolve_map(
+            &specs,
+            PairKind::Header,
+            "r",
+            "default",
+            &lu(&envl(&[]), &ev),
+            ResolveMode::Strict,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not a valid HTTP header value"), "{msg}");
+        assert!(!msg.contains("secret-value"), "{msg}");
+    }
+
+    #[test]
+    fn merge_specs_headers_are_case_insensitive() {
+        let mut base = BTreeMap::new();
+        base.insert("Authorization".into(), ValueSpec::Literal("a".into()));
+        let mut over = BTreeMap::new();
+        over.insert(
+            "authorization".into(),
+            ValueSpec::Sourced(SourceSpec {
+                env: vec!["T".into()],
+                ..Default::default()
+            }),
+        );
+        let m = merge_specs(base, over, true);
+        assert_eq!(m.len(), 1);
+        assert!(matches!(m["authorization"], ValueSpec::Sourced(_)));
     }
 }

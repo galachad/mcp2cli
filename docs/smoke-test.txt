@@ -104,7 +104,7 @@ demo://resource/collection/item/{itemId}  collection-item [application/json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
-Resource 7: This is a plaintext resource created at 5:21:20 PM
+Resource 7: This is a plaintext resource created at 5:47:55 PM
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
@@ -188,11 +188,11 @@ $ id=$(mcp2cli --stdio "npx -y @modelcontextprotocol/server-everything" --bg cal
 ID          STATUS       AGE  SERVER                   COMMAND
 <id>        running       Ns  npx -y @modelcontextpro… call trigger-long-running-operation
 
-$ mcp2cli jobs result 7cdc0817ea --wait --timeout 60
+$ mcp2cli jobs result de48052c1e --wait --timeout 60
 Long running operation completed. Duration: 3 seconds, Steps: 3.
 [exit 0]
 
-$ mcp2cli jobs result 57a42e001d --wait -o json --jq .content[0].text
+$ mcp2cli jobs result 480abf77ef --wait -o json --jq .content[0].text
 "The sum of 1 and 2 is 3."
 [exit 0]
 
@@ -200,32 +200,32 @@ $ mcp2cli jobs cancel <id>
 <id> canceled (exit 130)
 
 $ mcp2cli jobs prune --all-finished --dry-run
-would remove 7cdc0817ea
-would remove 3540e08d52
-would remove 57a42e001d
+would remove de48052c1e
+would remove 480abf77ef
+would remove d7bfb15cda
 would remove 3 job(s)
 [exit 0]
 
 $ mcp2cli creds set-header X-Api-Key -s everything-http --from-env DEMO_API_KEY
-stored header X-Api-Key for everything-http (default profile); fingerprint eeceefe7
+stored header X-Api-Key for everything-http (default profile); fingerprint 14ebc06d
 
 $ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY   # already stored
   error: header 'x-api-key' is already stored for 'everything-http' (default profile); pass --force to overwrite it
 
 $ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY --force
-replaced header x-api-key for everything-http (default profile); fingerprint 0e0a0593
+replaced header x-api-key for everything-http (default profile); fingerprint cdda9f99
 [exit 0]
 
 $ mcp2cli creds list
-SERVER               PROFILE    TYPE    NAME                     FINGERPRINT UPDATED
-everything-http      default    header  x-api-key                0e0a0593    2026-12-06T16:21:29Z
+SERVER               PROFILE    TYPE    NAME                     FINGERPRINT SOURCE           UPDATED
+everything-http      default    header  x-api-key                cdda9f99    store            2026-12-06T16:48:04Z
 [exit 0]
 
 $ mcp2cli auth status -s everything-http
 http://127.0.0.1:3187/mcp
   profile: default
   status:  not logged in
-  file:    /tmp/tmp.WQQzodkxhJ/credentials.toml
+  file:    /tmp/tmp.6xxOECeETV/credentials.toml
   stored headers: x-api-key
 [exit 0]
 
@@ -236,6 +236,28 @@ Echo: sent with a stored header
 $ mcp2cli creds set-header X-Api-Key -s everything-http --value nope
 error: refusing to take a secret from the command line: it would end up in your shell history and in `ps`. Omit it to be prompted (hidden), or use --stdin or --from-env VAR
 [exit 2]
+
+$ mcp2cli creds rm -s everything-http --all-profiles
+removed 1 stored value(s) for everything-http
+[exit 0]
+
+$ mcp2cli -s everything-http tools   # required sourced header missing
+  error: server 'everything-http': no value for header 'Authorization' of server 'everything-http' (default profile): nothing stored as stored header 'token', and environment variable 'SMOKE_TOKEN' is not set
+
+$ mcp2cli -s everything-http call echo --arg message=via env fallback
+Echo: via env fallback
+[exit 0]
+
+note: [servers.everything-http] uses this as header 'Authorization' (store 'token' first, then env $SMOKE_TOKEN); the value is then formatted as 'Bearer {}'
+$ mcp2cli -s everything-http info -o json --jq {sources: .credentialSources}
+{"sources":[{"type":"header","name":"Authorization","credential":"token","source":"store","required":true,"formatted":true}]}
+[exit 0]
+
+$ mcp2cli creds list -s everything-http
+SERVER               PROFILE    TYPE    NAME                     FINGERPRINT SOURCE           UPDATED
+everything-http      default    header  token                    1bde7994    store            2026-12-06T16:48:04Z
+everything-http      default    header  Authorization                        store            
+[exit 0]
 
 $ mcp2cli creds rm -s everything-http --all-profiles
 removed 1 stored value(s) for everything-http

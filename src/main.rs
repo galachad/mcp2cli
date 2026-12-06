@@ -297,29 +297,41 @@ fn resolve_format(opts: &ServerOpts) -> Result<(OutputFormat, Option<String>)> {
 }
 
 fn resolve_target(opts: &ServerOpts) -> Result<Target> {
-    let env = opts
+    Ok(resolve_connection(opts, config::ResolveMode::Strict)?.0)
+}
+
+/// Resolve how to reach the server, plus the source of each sourced credential (never values).
+fn resolve_connection(
+    opts: &ServerOpts,
+    mode: config::ResolveMode,
+) -> Result<(Target, Vec<config::ResolvedSource>)> {
+    let cli_env = opts
         .env
         .iter()
         .map(|e| config::parse_env(e))
         .collect::<Result<Vec<_>>>()?;
-    let headers = opts
+    let cli_headers = opts
         .headers
         .iter()
         .map(|h| config::parse_header(h))
         .collect::<Result<Vec<_>>>()?;
     let cfg = load_config_if_any(opts)?;
-    let target = if let Some(cmd) = &opts.stdio {
-        config::stdio_target(cmd, env)?
+    let env_get = |k: &str| std::env::var(k).ok();
+    let (target, sources) = if let Some(cmd) = &opts.stdio {
+        (config::stdio_target(cmd, cli_env.clone())?, Vec::new())
     } else if let Some(url) = &opts.http {
         let (profile, interactive) = resolve_profile(opts, None, cfg.as_ref())?;
         let stored = stored_creds(opts, url, &profile)?;
-        Target::Http {
-            url: url.clone(),
-            headers: config::merge_pairs(stored.header_pairs(), headers, true),
-            oauth: Default::default(),
-            profile,
-            interactive,
-        }
+        (
+            Target::Http {
+                url: url.clone(),
+                headers: config::merge_pairs(stored.header_pairs(), cli_headers.clone(), true),
+                oauth: Default::default(),
+                profile,
+                interactive,
+            },
+            Vec::new(),
+        )
     } else if let Some(name) = &opts.server {
         let path = config_path(opts)?;
         let cfg = config::load(&path)?;
@@ -333,19 +345,28 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
         })?;
         let (profile, interactive) = resolve_profile(opts, Some(entry), Some(&cfg))?;
         let stored = stored_creds(opts, name, &profile)?;
-        match entry
-            .to_target_for(&profile, cfg.interactive)
-            .with_context(|| format!("server '{name}'"))?
-        {
+        let store_h = config::store_header_lookup(&stored);
+        let store_e = config::store_env_lookup(&stored);
+        let lookups = config::Lookups {
+            store_header: &store_h,
+            store_env: &store_e,
+            env: &env_get,
+        };
+        let (target, sources) = entry
+            .connect(name, &profile, cfg.interactive, lookups, mode)
+            .with_context(|| format!("server '{name}'"))?;
+        let target = match target {
             Target::Stdio {
                 program,
                 args,
                 env: base,
             } => {
-                // Precedence: --env > stored credentials > config `env`.
+                // Precedence: --env > unsourced stored env > config `env` (store-then-env already applied).
+                let stored_env =
+                    config::without_sourced(stored.env_pairs(), &sources, config::PairKind::Env);
                 let env = config::merge_pairs(
-                    config::merge_pairs(base, stored.env_pairs(), false),
-                    env,
+                    config::merge_pairs(base, stored_env, false),
+                    cli_env,
                     false,
                 );
                 Target::Stdio { program, args, env }
@@ -357,10 +378,15 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
                 profile,
                 interactive: entry_interactive,
             } => {
-                // Precedence: --header > stored credentials > config `headers`.
+                // Precedence: --header > unsourced stored headers > config (store-then-env already applied).
+                let stored_headers = config::without_sourced(
+                    stored.header_pairs(),
+                    &sources,
+                    config::PairKind::Header,
+                );
                 let headers = config::merge_pairs(
-                    config::merge_pairs(base, stored.header_pairs(), true),
-                    headers,
+                    config::merge_pairs(base, stored_headers, true),
+                    cli_headers,
                     true,
                 );
                 Target::Http {
@@ -371,7 +397,8 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
                     interactive: entry_interactive.or(interactive),
                 }
             }
-        }
+        };
+        (target, sources)
     } else {
         bail!("no server given: use --stdio <command>, --http <url> or -s <name> (see --help)");
     };
@@ -381,7 +408,15 @@ fn resolve_target(opts: &ServerOpts) -> Result<Target> {
     if matches!(target, Target::Http { .. }) && !opts.env.is_empty() {
         eprintln!("warning: --env is ignored for HTTP servers");
     }
-    Ok(target)
+    Ok((target, sources))
+}
+
+/// Probe sourced credentials for display (`creds list` / `auth status` / `info`): never errors
+/// on a missing required value, and never returns values.
+pub(crate) fn probe_sources(opts: &ServerOpts) -> Vec<config::ResolvedSource> {
+    resolve_connection(opts, config::ResolveMode::Probe)
+        .map(|(_, s)| s)
+        .unwrap_or_default()
 }
 
 /// Stored static credentials for a server (config name, or URL for `--http`) and profile.
@@ -463,7 +498,7 @@ async fn run(cli: Cli, worker: Option<&jobs::Worker>) -> Result<u8> {
     if let Cmd::Auth { action } = &cli.command {
         return cmd_auth(&cli.server, action, format, jq.as_deref()).await;
     }
-    let target = resolve_target(&cli.server)?;
+    let (target, sources) = resolve_connection(&cli.server, config::ResolveMode::Strict)?;
     let mut client = connect_with_auth(&target, &cli.server).await?;
     // Background tool calls may take long: no per-call limit unless --timeout was given.
     let call_timeout = match (cli.server.timeout, worker) {
@@ -474,6 +509,7 @@ async fn run(cli: Cli, worker: Option<&jobs::Worker>) -> Result<u8> {
     let ctx = ExecCtx {
         worker,
         call_timeout,
+        sources,
     };
     let outcome = match worker {
         None => execute(&mut client, cli.command, &ctx).await,
@@ -903,6 +939,22 @@ async fn cmd_auth(
                         }),
                 );
             }
+            if opts.server.is_some() {
+                let srcs: Vec<Value> = probe_sources(opts).iter().map(|s| s.to_value()).collect();
+                if !srcs.is_empty() {
+                    let attached = !values.is_empty();
+                    for v in values.iter_mut() {
+                        v["credential_sources"] = json!(srcs.clone());
+                    }
+                    if !attached {
+                        values.push(json!({
+                            "server": opts.server,
+                            "kind": "stored-credentials",
+                            "credential_sources": srcs,
+                        }));
+                    }
+                }
+            }
             // A single selected server with one profile stays an object (backward compatible).
             let payload = if selected && values.len() == 1 {
                 values[0].clone()
@@ -917,9 +969,11 @@ async fn cmd_auth(
                         .iter()
                         .map(|v| {
                             if v["kind"] == "stored-credentials" {
-                                credcmd::render_status_row(v)
+                                credcmd::render_status_row(v) + &credcmd::render_sources(v)
                             } else {
-                                oauth::render_status(v) + &credcmd::render_stored_line(v)
+                                oauth::render_status(v)
+                                    + &credcmd::render_stored_line(v)
+                                    + &credcmd::render_sources(v)
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1479,6 +1533,8 @@ struct ExecCtx<'a> {
     worker: Option<&'a jobs::Worker>,
     /// Limit for the long-running request (`tools/call` / `tasks/result`); `None` = no limit.
     call_timeout: Option<Duration>,
+    /// How sourced credentials were resolved (names and origins, never values).
+    sources: Vec<config::ResolvedSource>,
 }
 
 async fn execute(client: &mut Client, cmd: Cmd, ctx: &ExecCtx<'_>) -> Result<Outcome> {
@@ -1597,14 +1653,18 @@ async fn execute(client: &mut Client, cmd: Cmd, ctx: &ExecCtx<'_>) -> Result<Out
                 .await?;
             Outcome::ok("prompt", res)
         }
-        Cmd::Info => Outcome::ok(
-            "info",
-            json!({
+        Cmd::Info => {
+            let mut info = json!({
                 "serverInfo": client.server_info,
                 "protocolVersion": client.protocol_version,
                 "capabilities": client.capabilities,
-            }),
-        ),
+            });
+            if !ctx.sources.is_empty() {
+                info["credentialSources"] =
+                    json!(ctx.sources.iter().map(|s| s.to_value()).collect::<Vec<_>>());
+            }
+            Outcome::ok("info", info)
+        }
         Cmd::Servers | Cmd::Auth { .. } | Cmd::Jobs { .. } | Cmd::Creds { .. } => unreachable!(),
     })
 }

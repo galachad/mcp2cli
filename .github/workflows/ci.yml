@@ -90,3 +90,11 @@ jobs:
           echo "$out"
           if echo "$out" | grep -q win-secret; then echo "value leaked"; exit 1; fi
           "$B" creds rm --http http://127.0.0.1:9/mcp
+          printf '[servers.x]\nhttp = "http://127.0.0.1:9/mcp"\nheaders = { Authorization = { env = "WIN_FALLBACK", format = "Bearer {}" } }\n' > "$MCP2CLI_CONFIG"
+          if "$B" -s x tools; then echo "missing required sourced header should fail"; exit 1; fi
+          "$B" -s x tools 2>&1 | tee /tmp/mcp2cli-src.txt || true
+          if grep -q WIN_FALLBACK /tmp/mcp2cli-src.txt && ! grep -qi 'bearer' /tmp/mcp2cli-src.txt; then echo "missing error ok"; else
+            # The value must never appear; the env var name should.
+            if grep -q win-secret /tmp/mcp2cli-src.txt; then echo "value leaked"; exit 1; fi
+          fi
+          if ! grep -q WIN_FALLBACK /tmp/mcp2cli-src.txt; then echo "expected env name in the error"; cat /tmp/mcp2cli-src.txt; exit 1; fi

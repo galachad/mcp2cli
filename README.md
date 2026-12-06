@@ -28,7 +28,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.3.0
+VER=0.4.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -40,7 +40,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.3.0
+VER=0.4.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -51,7 +51,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.3.0"
+$ver = "0.4.0"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
@@ -310,15 +310,61 @@ mcp2cli auth status -s remote           # also names the stored headers
   *This protects against the CLI, not against someone who can read your files or your process environment.*
 * **Precedence when sending** (highest first), header names compared case-insensitively:
   1. `--header` / `-H` on the command line
-  2. stored credentials (`creds set-header` / `set-bearer`)
-  3. `[servers.NAME.profiles.P].headers`, then `[servers.NAME].headers` in the config
+  2. For a name **not** declared as [sourced](#store-then-env) in the config: auto-applied stored credentials
+     (`creds set-header` / `set-bearer`)
+  3. The config value. A plain string is used as-is (after `${VAR}` / `$(command)` expansion). A *sourced*
+     entry resolves as: store (current server + profile, `credential` key) → env var(s) in order → `default` →
+     error if `required` (the default) or omit if `required = false`. A `format` is applied to the raw value.
+     Auto-applied stored credentials of the same name are **not** added on top, so a `format` is not overwritten.
 
-  For stdio servers: `--env` > stored env (`creds set-env`) > `[servers.NAME].env`.
+  For stdio servers the same rules apply with `--env`, `creds set-env` and `[servers.NAME].env` (and
+  `[servers.NAME.profiles.P].env`).
 * **Stored `Authorization` vs OAuth:** like any explicit `Authorization` header, a stored one **wins over OAuth**: the
   stored token is sent and OAuth (stored tokens, on-demand login) is not used for that server and profile. Remove it
   with `creds unset-header Authorization -s NAME` to use OAuth again. `set-header Authorization` prints a note.
 * `auth logout` only touches OAuth state; stored headers and env are removed with `creds unset-*` / `creds rm`.
 * Stored `$(...)` or `${VAR}` in a value is kept literally (no expansion), unlike values in `servers.toml`.
+* `creds list` (with `-s`), `auth status` and `info` may show the *source* used for a sourced entry (`store`,
+  `env $VAR`, `default`, or `missing`) but never the value. `creds set-*` mentions the matching config entry when
+  there is one.
+
+### Store then env
+
+In `servers.toml`, a header (HTTP) or env var (stdio) can be a table instead of a string: mcp2cli then reads the
+[internal credentials store](#stored-credentials-headers-and-env) first, and if nothing is stored falls back to the
+environment. This is resolved when the command runs, including inside a [background job](#background-jobs) worker
+(which inherits the environment of the process that started it).
+
+```toml
+[servers.remote]
+http = "https://example.com/mcp"
+# credential defaults to the header name; env may be a string or a list; format is optional
+headers = { Authorization = { credential = "token", env = ["REMOTE_TOKEN", "ALT_TOKEN"], format = "Bearer {}" } }
+
+# Long form, equivalent:
+# [servers.remote.headers.X-Api-Key]
+# credential = "X-Api-Key"
+# env = "REMOTE_KEY"
+# required = false          # omit the header if neither store nor env has a value (default: true)
+
+[servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = { credential = "GITHUB_TOKEN", env = "GH_TOKEN" } }
+
+[servers.github.profiles.work]
+env = { GITHUB_TOKEN = { env = "WORK_GH_TOKEN" } }
+```
+
+| Key | Meaning |
+|-----|---------|
+| `credential` | Name in the store (`creds set-header` / `set-env`). Defaults to the header or env var name. Looked up for the current profile. |
+| `env` | Fallback variable, or a list tried in order. An unset or empty variable is skipped. |
+| `format` | Optional template with a `{}` placeholder, applied to the raw value (e.g. `"Bearer {}"`). Store the *raw* token (not `creds set-bearer`) when you use this, or you will get `Bearer Bearer …`. |
+| `default` | Last-resort literal (expanded like other config strings) if the store and env are empty. |
+| `required` | `true` (default): exit 2 naming the store key and env vars (never the value). `false`: omit the header/env. |
+
+Plain string headers and env vars keep working, including `${VAR}` and `$(command)`.
 
 ## Background jobs
 
@@ -384,6 +430,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/docs"]
 [servers.remote]
 http = "https://example.com/mcp"
 headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
+
+# Store first, then an environment variable (see [Store then env](#store-then-env)):
+[servers.api]
+http = "https://mcp.example.com/mcp"
+headers = { Authorization = { credential = "token", env = "API_TOKEN", format = "Bearer {}" } }
 ```
 
 * Each server needs exactly one of `stdio` (a command line), `command` (+ `args`), or `http`.
@@ -394,7 +445,8 @@ headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
   seconds; if it fails or times out, mcp2cli exits with code 2 and prints the command's stderr.
   Write `\$(` for a literal `$(`.
 * `--header` / `--env` on the command line are not substituted this way (your shell already did that) and are
-  added on top of the config.
+  added on top of the config. A table value (`{ credential = "…", env = "…" }`) is resolved from the
+  [credentials store then the environment](#store-then-env) instead of being expanded as a string.
 * Optional `output = "text"|"json"|"toon"` at the top of the file (or on a single server) sets the default
   format when `-o` / `--json` are not given.
 
@@ -540,7 +592,9 @@ URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; ov
 * Stored credentials: write-only by design (to change one, set it again with `--force`); no OS keychain integration (the
   file is plain text with mode `0600`); keyed by server name or exact URL (a trailing slash makes a different key); the
   hidden prompt reads one line (use `--stdin` for anything else); orphaned entries of servers removed from the config
-  are still listed by `creds list` and removable with `creds rm -s NAME`.
+  are still listed by `creds list` and removable with `creds rm -s NAME`. Sourced config entries (`store` then `env`)
+  have no server-level shortcut (declare each header/env); `format` is a single `{}` replacement, not a general template
+  language; a background job sees only the environment it inherited when it was started.
 * Image/audio/binary results are not written to files; use `--json` and decode the base64 yourself.
 * Background jobs: liveness is checked by pid, so a reused pid can briefly make a dead job look alive; there is no
   job queue or concurrency limit (each `--bg` starts a worker right away); a stdio server lives inside its job, so
