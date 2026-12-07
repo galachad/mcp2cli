@@ -52,7 +52,7 @@ fn stdio_lists_tools() {
 
     let o = run(&["--stdio", &stdio_arg(), "tools", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 6);
+    assert_eq!(v.as_array().unwrap().len(), 12);
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn http_transport_with_headers_session_and_sse() {
 
     // Without credentials the server answers 401 and we explain it.
     let o = run(&["--http", &url, "tools"]);
-    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
     assert!(
         err(&o).contains("401") && err(&o).contains("authentication"),
         "{}",
@@ -369,7 +369,10 @@ fn jq_filters_call_and_lists() {
 
     let o = run(&["--stdio", &stdio_arg(), "tools", "--jq", ".[].name"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(out(&o).trim(), "echo\nadd\njoin\nfail\nslow\nreport");
+    assert_eq!(
+        out(&o).trim(),
+        "echo\nadd\njoin\nfail\nslow\nreport\nask\nask_url\nsample\nroots\nmedia\nmutate"
+    );
 
     // multiple results, JSON is compact NDJSON
     let o = run(&[
@@ -377,14 +380,11 @@ fn jq_filters_call_and_lists() {
         &stdio_arg(),
         "tools",
         "--jq",
-        ".[].name",
+        ".[:3][].name",
         "-o",
         "json",
     ]);
-    assert_eq!(
-        out(&o).trim(),
-        "\"echo\"\n\"add\"\n\"join\"\n\"fail\"\n\"slow\"\n\"report\""
-    );
+    assert_eq!(out(&o).trim(), "\"echo\"\n\"add\"\n\"join\"");
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn toon_output_and_json_alias() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     // tabular array of uniform objects
-    assert!(s.contains("[6]{name}:") || s.contains("name:"), "{s}");
+    assert!(s.contains("[12]{name}:") || s.contains("name:"), "{s}");
     assert!(s.contains("echo") && s.contains("fail"), "{s}");
 }
 

@@ -153,6 +153,7 @@ struct CodeInfo {
     redirect_uri: String,
     challenge: String,
     resource: String,
+    scope: String,
 }
 
 struct State {
@@ -162,12 +163,17 @@ struct State {
     device_endpoint: bool,
     prm_header: bool,
     deny: bool,
+    revocation: bool,
+    revoke_fail: bool,
+    /// Listed before the real authorization server in the resource metadata.
+    extra_as: Option<String>,
     // server state
     counter: u32,
     codes: HashMap<String, CodeInfo>,
     access: HashMap<String, String>,  // access token -> resource
     refresh: HashMap<String, String>, // refresh token -> client id
     clients: HashMap<String, Value>,
+    scopes: HashMap<String, String>, // access or refresh token -> granted scope
     device_polls: HashMap<String, u32>,
     // observations
     registrations: Vec<Value>,
@@ -175,6 +181,7 @@ struct State {
     token_requests: Vec<HashMap<String, String>>,
     token_basic_auth: Vec<Option<String>>,
     mcp_auth_seen: Vec<Option<String>>,
+    revocations: Vec<HashMap<String, String>>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -200,17 +207,22 @@ fn start() -> Mock {
         device_endpoint: true,
         prm_header: true,
         deny: false,
+        revocation: true,
+        revoke_fail: false,
+        extra_as: None,
         counter: 0,
         codes: HashMap::new(),
         access: HashMap::new(),
         refresh: HashMap::new(),
         clients: HashMap::new(),
+        scopes: HashMap::new(),
         device_polls: HashMap::new(),
         registrations: vec![],
         authorizes: vec![],
         token_requests: vec![],
         token_basic_auth: vec![],
         mcp_auth_seen: vec![],
+        revocations: vec![],
     }));
 
     {
@@ -242,11 +254,15 @@ fn start() -> Mock {
 
 fn mcp_handler(st: &Shared, mcp_base: &str, mcp_url: &str, as_url: &str, req: Req) -> Resp {
     if req.method == "GET" && req.path == "/.well-known/oauth-protected-resource/mcp" {
+        let mut servers = vec![json!(as_url)];
+        if let Some(extra) = st.lock().unwrap().extra_as.clone() {
+            servers.insert(0, json!(extra));
+        }
         return Resp::json(
             200,
             json!({
                 "resource": mcp_url,
-                "authorization_servers": [as_url],
+                "authorization_servers": servers,
                 "scopes_supported": ["mcp:read", "mcp:write"],
             }),
         );
@@ -255,6 +271,7 @@ fn mcp_handler(st: &Shared, mcp_base: &str, mcp_url: &str, as_url: &str, req: Re
         return Resp::status(404);
     }
     let auth = req.headers.get("authorization").cloned();
+    let granted;
     {
         let mut s = st.lock().unwrap();
         s.mcp_auth_seen.push(auth.clone());
@@ -277,6 +294,8 @@ fn mcp_handler(st: &Shared, mcp_base: &str, mcp_url: &str, as_url: &str, req: Re
             }
             return r;
         }
+        let token = auth.as_deref().unwrap_or("").trim_start_matches("Bearer ");
+        granted = s.scopes.get(token).cloned().unwrap_or_default();
     }
     let msg: Value = serde_json::from_str(&req.body).unwrap_or_default();
     let id = msg["id"].clone();
@@ -293,7 +312,27 @@ fn mcp_handler(st: &Shared, mcp_base: &str, mcp_url: &str, as_url: &str, req: Re
             "name": "whoami",
             "description": "Returns a greeting",
             "inputSchema": {"type": "object", "properties": {}}
+        }, {
+            "name": "admin",
+            "description": "Needs the mcp:admin scope",
+            "inputSchema": {"type": "object", "properties": {}}
         }]}),
+        "tools/call" if msg["params"]["name"] == "admin" => {
+            if !granted.split(' ').any(|s| s == "mcp:admin") {
+                return Resp {
+                    status: 403,
+                    headers: vec![(
+                        "WWW-Authenticate".into(),
+                        format!(
+                            "Bearer error=\"insufficient_scope\", scope=\"mcp:read mcp:write mcp:admin\", resource_metadata=\"{mcp_base}/.well-known/oauth-protected-resource/mcp\", error_description=\"admin needs mcp:admin\""
+                        ),
+                    )],
+                    body: "forbidden".into(),
+                };
+            }
+            json!({"content": [{"type": "text", "text": format!("admin ok ({granted})")}]})
+        }
+        "tools/call" => json!({"content": [{"type": "text", "text": "hello"}]}),
         _ => json!({}),
     };
     Resp::json(200, json!({"jsonrpc": "2.0", "id": id, "result": result}))
@@ -305,11 +344,22 @@ fn next_id(s: &mut State) -> u32 {
 }
 
 fn issue_tokens(s: &mut State, client_id: &str, resource: &str) -> Value {
+    issue_scoped(s, client_id, resource, "mcp:read mcp:write")
+}
+
+fn issue_scoped(s: &mut State, client_id: &str, resource: &str, scope: &str) -> Value {
+    let scope = if scope.is_empty() {
+        "mcp:read mcp:write"
+    } else {
+        scope
+    };
     let n = next_id(s);
     let (at, rt) = (format!("at-{n}"), format!("rt-{n}"));
     s.access.insert(at.clone(), resource.to_string());
     s.refresh.insert(rt.clone(), client_id.to_string());
-    json!({"access_token": at, "token_type": "Bearer", "expires_in": 3600, "refresh_token": rt, "scope": "mcp:read mcp:write"})
+    s.scopes.insert(at.clone(), scope.to_string());
+    s.scopes.insert(rt.clone(), scope.to_string());
+    json!({"access_token": at, "token_type": "Bearer", "expires_in": 3600, "refresh_token": rt, "scope": scope})
 }
 
 fn as_handler(st: &Shared, mcp_url: &str, as_url: &str, req: Req) -> Resp {
@@ -332,6 +382,9 @@ fn as_handler(st: &Shared, mcp_url: &str, as_url: &str, req: Req) -> Resp {
             }
             if s.device_endpoint {
                 m["device_authorization_endpoint"] = json!(format!("{as_url}/device"));
+            }
+            if s.revocation {
+                m["revocation_endpoint"] = json!(format!("{as_url}/revoke"));
             }
             Resp::json(200, m)
         }
@@ -375,6 +428,7 @@ fn as_handler(st: &Shared, mcp_url: &str, as_url: &str, req: Req) -> Resp {
                     redirect_uri: redirect.clone(),
                     challenge: q.get("code_challenge").cloned().unwrap_or_default(),
                     resource: q.get("resource").cloned().unwrap_or_default(),
+                    scope: q.get("scope").cloned().unwrap_or_default(),
                 },
             );
             Resp::redirect(&format!("{redirect}?code={code}&state={state}"))
@@ -443,15 +497,16 @@ fn as_handler(st: &Shared, mcp_url: &str, as_url: &str, req: Req) -> Resp {
                     {
                         return Resp::oauth_err("invalid_grant");
                     }
-                    let resource = info.resource.clone();
-                    Resp::json(200, issue_tokens(&mut s, &client_id, &resource))
+                    let (resource, scope) = (info.resource.clone(), info.scope.clone());
+                    Resp::json(200, issue_scoped(&mut s, &client_id, &resource, &scope))
                 }
                 Some("refresh_token") => {
                     let rt = f.get("refresh_token").cloned().unwrap_or_default();
                     if s.refresh.remove(&rt).as_deref() != Some(client_id.as_str()) {
                         return Resp::oauth_err("invalid_grant");
                     }
-                    Resp::json(200, issue_tokens(&mut s, &client_id, mcp_url))
+                    let scope = s.scopes.get(&rt).cloned().unwrap_or_default();
+                    Resp::json(200, issue_scoped(&mut s, &client_id, mcp_url, &scope))
                 }
                 Some("urn:ietf:params:oauth:grant-type:device_code") => {
                     let dc = f.get("device_code").cloned().unwrap_or_default();
@@ -466,6 +521,17 @@ fn as_handler(st: &Shared, mcp_url: &str, as_url: &str, req: Req) -> Resp {
                 }
                 _ => Resp::oauth_err("unsupported_grant_type"),
             }
+        }
+        ("POST", "/revoke") => {
+            let f = form(&req.body);
+            s.revocations.push(f.clone());
+            if s.revoke_fail {
+                return Resp::status(503);
+            }
+            let t = f.get("token").cloned().unwrap_or_default();
+            s.access.remove(&t);
+            s.refresh.remove(&t);
+            Resp::status(200)
         }
         _ => Resp::status(404),
     }
@@ -1263,4 +1329,158 @@ fn config_interactive_false_blocks_on_demand_login() {
         .env_remove("MCP2CLI_INTERACTIVE")
         .output()
         .unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// revocation, step-up, multiple authorization servers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn logout_revokes_tokens() {
+    let m = start();
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    let rec = m.rec(&m.mcp_url);
+    let (at, rt) = (
+        rec["access_token"].as_str().unwrap().to_string(),
+        rec["refresh_token"].as_str().unwrap().to_string(),
+    );
+    let o = m.run(&["auth", "logout", "--http", &m.mcp_url]);
+    ok(&o);
+    assert!(err(&o).contains("Revoked"), "{}", err(&o));
+    assert!(!err(&o).contains(&at) && !err(&o).contains(&rt));
+    m.st(|s| {
+        assert_eq!(s.revocations.len(), 2, "{:?}", s.revocations);
+        assert_eq!(s.revocations[0]["token"], rt);
+        assert_eq!(s.revocations[0]["token_type_hint"], "refresh_token");
+        assert_eq!(s.revocations[1]["token"], at);
+        assert_eq!(s.revocations[1]["token_type_hint"], "access_token");
+        assert!(!s.access.contains_key(&at));
+    });
+    let v = m.creds_toml();
+    assert!(
+        v.get("servers")
+            .and_then(|s| s.get(m.mcp_url.as_str()))
+            .is_none()
+    );
+}
+
+#[test]
+fn logout_forgets_locally_when_revocation_fails() {
+    let m = start();
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    m.st(|s| s.revoke_fail = true);
+    let o = m.run(&["auth", "logout", "--http", &m.mcp_url]);
+    ok(&o);
+    assert!(err(&o).contains("forgotten locally anyway"), "{}", err(&o));
+    let v = m.creds_toml();
+    assert!(
+        v.get("servers")
+            .and_then(|s| s.get(m.mcp_url.as_str()))
+            .is_none()
+    );
+
+    // no revocation endpoint at all: nothing to call, still logged out
+    let m = start();
+    m.st(|s| s.revocation = false);
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    let o = m.run(&["auth", "logout", "--http", &m.mcp_url]);
+    ok(&o);
+    m.st(|s| assert!(s.revocations.is_empty()));
+}
+
+#[test]
+fn insufficient_scope_steps_up_interactively() {
+    let m = start();
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    let o = m.run(&["--http", &m.mcp_url, "call", "admin"]);
+    ok(&o);
+    assert!(out(&o).contains("admin ok"), "{}", out(&o));
+    assert!(out(&o).contains("mcp:admin"), "{}", out(&o));
+    assert!(err(&o).contains("more permissions"), "{}", err(&o));
+    m.st(|s| {
+        assert_eq!(s.authorizes.len(), 2);
+        let scope = &s.authorizes[1]["scope"];
+        assert!(scope.split(' ').any(|x| x == "mcp:admin"), "{scope}");
+        assert!(scope.split(' ').any(|x| x == "mcp:read"), "{scope}");
+    });
+    // the new token is stored and reused
+    let o = m.run_env(
+        &["--http", &m.mcp_url, "call", "admin"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    );
+    ok(&o);
+    m.st(|s| assert_eq!(s.authorizes.len(), 2));
+}
+
+#[test]
+fn insufficient_scope_non_interactive_hint_and_login_scope() {
+    let m = start();
+    ok(&m.run(&["auth", "login", "--http", &m.mcp_url]));
+    let o = m.run_env(
+        &["--http", &m.mcp_url, "call", "admin"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    );
+    assert!(!o.status.success());
+    let e = err(&o);
+    assert!(e.contains("insufficient_scope") || e.contains("403"), "{e}");
+    assert!(
+        e.contains("--scope \"mcp:read mcp:write mcp:admin\""),
+        "{e}"
+    );
+    m.st(|s| assert_eq!(s.authorizes.len(), 1));
+
+    // follow the hint
+    ok(&m.run(&[
+        "auth",
+        "login",
+        "--http",
+        &m.mcp_url,
+        "--scope",
+        "mcp:admin",
+    ]));
+    m.st(|s| {
+        let scope = &s.authorizes[1]["scope"];
+        assert!(
+            scope.contains("mcp:admin") && scope.contains("mcp:read"),
+            "{scope}"
+        );
+    });
+    let o = m.run_env(
+        &["--http", &m.mcp_url, "call", "admin"],
+        &[("MCP2CLI_INTERACTIVE", "0")],
+    );
+    ok(&o);
+}
+
+#[test]
+fn multiple_authorization_servers_first_that_works() {
+    let m = start();
+    // a dead authorization server listed first
+    let dead = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        a
+    };
+    m.st(|s| s.extra_as = Some(dead.clone()));
+    let o = m.run(&["auth", "login", "--http", &m.mcp_url]);
+    ok(&o);
+    assert!(
+        err(&o).contains(&format!("using authorization server {}", m.as_url)),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(
+        m.rec(&m.mcp_url)["issuer"].as_str(),
+        Some(m.as_url.as_str())
+    );
+
+    // pinned to the dead one in the config: clear error naming the setting
+    m.write_cfg(&format!(
+        "[servers.web]\nhttp = \"{}\"\noauth = {{ auth_server = \"{dead}\" }}\n",
+        m.mcp_url
+    ));
+    let o = m.run(&["auth", "login", "-s", "web"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains(&dead), "{}", err(&o));
 }
