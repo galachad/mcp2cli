@@ -1019,7 +1019,16 @@ mod tests {
             panic!("second slot should be free")
         };
         drop(a);
-        assert!(matches!(try_slot(&dir, 1), Slot::Held(_)));
+        // A child forked by a parallel test may briefly share the descriptor (until its exec),
+        // so allow the release a moment.
+        let start = std::time::Instant::now();
+        while !matches!(try_slot(&dir, 1), Slot::Held(_)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "slot was not released"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
