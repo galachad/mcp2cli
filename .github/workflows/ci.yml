@@ -98,3 +98,33 @@ jobs:
             if grep -q win-secret /tmp/mcp2cli-src.txt; then echo "value leaked"; exit 1; fi
           fi
           if ! grep -q WIN_FALLBACK /tmp/mcp2cli-src.txt; then echo "expected env name in the error"; cat /tmp/mcp2cli-src.txt; exit 1; fi
+      - name: v0.5 features smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MCP2CLI_STATE_DIR="$RUNNER_TEMP/state5" MCP2CLI_CACHE_DIR="$RUNNER_TEMP/cache5" MCP2CLI_NO_UPDATE_CHECK=1
+          export MCP2CLI_CONFIG="$RUNNER_TEMP/v5.toml" MOCK_TICK_MS=100
+          B=target/debug/mcp2cli.exe
+          M=target/debug/examples/mock_server.exe
+          printf 'cache_ttl = "10m"\n[servers.mock]\ncommand = "%s"\n[jobs]\nmax_concurrent = 1\n' "$(cygpath -m "$PWD/$M")" > "$MCP2CLI_CONFIG"
+          # saving binary results (names stay inside the directory)
+          "$B" -s mock call media --save-dir "$RUNNER_TEMP/out"
+          test -f "$RUNNER_TEMP/out/media-image.png" && test -f "$RUNNER_TEMP/out/evil.sh"
+          # elicitation: declined when not interactive, answered from --elicit-json
+          "$B" -s mock call ask | grep -q action=decline
+          "$B" -s mock --elicit-json '{"name":"Ada","color":"red"}' call ask | grep -q '"name":"Ada"'
+          # list cache
+          "$B" -s mock tools --jq length
+          "$B" cache status | grep -q "tools"
+          "$B" cache clear
+          # watch with subscriptions
+          test "$("$B" -s mock watch mock://counter --count 2 -o json --jq .update | tr -d '\r' | tr '\n' ' ')" = "0 1 2 "
+          # doctor
+          "$B" doctor -s mock
+          # job concurrency limit
+          a=$("$B" -s mock --bg call slow --arg seconds=3)
+          sleep 1
+          b=$("$B" -s mock --bg call slow --arg seconds=1)
+          "$B" jobs list
+          test "$("$B" jobs result "$b" --wait --timeout 60)" = "slept 1s"
+          "$B" jobs result "$a" --wait --timeout 60
