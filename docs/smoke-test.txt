@@ -31,6 +31,12 @@ toggle-simulated-logging()
     Toggles simulated, random-leveled logging on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes logging/setLevel; use trigger-log-messages with a per-request log level instead.
 toggle-subscriber-updates()
     Toggles simulated resource subscription updates on or off. Deprecated: 2025-era clients only, since protocol version 2026-07-28 removes resources/subscribe; use trigger-resource-update with a subscriptions/listen stream instead.
+trigger-elicitation-request()
+    Trigger a Request from the Server for User Elicitation
+trigger-multi-step-elicitation()
+    Asks the user for their name, then for a favorite color addressed to them by that name, carrying the first answer to the second round in requestState. Demonstrates multi-round-trip requests (input_required) and requestState on protocol version 2026-07-28; 2025-era clients get the same flow as elicitation requests.
+trigger-url-elicitation(url: string, message?: string, elicitationId?: string, errorPath?: boolean)
+    Trigger a URL elicitation so the client can direct the user to a browser flow. Supports two mechanisms: the request path (elicitation/create, default) which awaits the user's response, and the error path (UrlElicitationRequiredError, -32042) which signals the client to handle URL elicitation via the error response. Set errorPath=true to use the error path. On protocol version 2026-07-28 the server instead returns the URL elicitation in-band (input_required).
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything describe get-sum
@@ -63,7 +69,7 @@ $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-struct
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-annotated-message --arg messageType=success --arg includeImage=true
 Operation completed successfully
-[image: image/png, 1716 base64 chars; use --json to get the data]
+[image: image/png, 1716 base64 chars; use --save-dir DIR to write it to a file, or --json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-sum --arg a=notanumber --arg b=1
@@ -104,7 +110,7 @@ demo://resource/collection/item/{itemId}  collection-item [application/json]
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything read demo://resource/dynamic/text/7
-Resource 7: This is a plaintext resource created at 5:47:55 PM
+Resource 7: This is a plaintext resource created at 2:30:48 AM
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything prompts
@@ -139,6 +145,9 @@ trigger-long-running-operation
 trigger-resource-update
 toggle-simulated-logging
 toggle-subscriber-updates
+trigger-elicitation-request
+trigger-multi-step-elicitation
+trigger-url-elicitation
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-structured-content --arg location=Chicago --jq .temperature
@@ -151,7 +160,7 @@ content[1]{type,text}:
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools -o toon --jq [.[] | {name}]
-[16]{name}:
+[19]{name}:
   echo
   get-annotated-message
   get-env
@@ -168,11 +177,168 @@ $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools -o toon -
   trigger-resource-update
   toggle-simulated-logging
   toggle-subscriber-updates
+  trigger-elicitation-request
+  trigger-multi-step-elicitation
+  trigger-url-elicitation
 [exit 0]
 
 $ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything tools --jq [[
 error: invalid jq filter '[[': syntax error
 [exit 2]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call get-tiny-image --save-dir <tmp>/out
+saved <tmp>/out/get-tiny-image-image.png
+Here's the image you requested:
+[image saved to <tmp>/out/get-tiny-image-image.png (image/png, 1285 bytes)]
+The image above is the MCP logo.
+[exit 0]
+
+<tmp>/out/get-tiny-image-image.png: PNG image data, 20 x 20, 8-bit/color RGBA, non-interlaced
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call trigger-elicitation-request --jq .content[0].text
+note: mcp-servers/everything asked for input: "Please provide inputs for the following fields:"; declined because mcp2cli is not interactive (answer in scripts with --elicit-json)
+❌ User declined to provide the requested information.
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything --elicit-json {"name": "Ada", "email": "ada@example.com"} call trigger-elicitation-request
+✅ User provided the requested information!
+User inputs:
+- Name: Ada
+- Favorite first line: It was a dark and stormy night.
+- Email: ada@example.com
+- Favorite integer: 42
+- Favorite number: 3.14
+- Favorite friend: Monica
+- Favorite instruments: Guitar
+- Favorite hero: hero-1
+- Favorite fish: fish-1
+- Favorite pet: pet-1
+
+Raw result: {
+  "action": "accept",
+  "content": {
+    "name": "Ada",
+    "firstLine": "It was a dark and stormy night.",
+    "email": "ada@example.com",
+    "integer": 42,
+    "number": 3.14,
+    "untitledSingleSelectEnum": "Monica",
+    "untitledMultipleSelectEnum": [
+      "Guitar"
+    ],
+    "titledSingleSelectEnum": "hero-1",
+    "titledMultipleSelectEnum": [
+      "fish-1"
+    ],
+    "legacyTitledEnum": "pet-1"
+  }
+}
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call trigger-url-elicitation --arg url=https://example.com/connect --arg errorPath=true
+error: the server needs you to open a web page first: This request requires browser-based authorization.
+  open: https://modelcontextprotocol.io
+        (Open this link to satisfy the prerequisite, then retry the request.)
+  hint: complete it in a browser, then run the same command again
+[exit 2]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything call trigger-sampling-request --arg prompt=hi
+error: unknown tool 'trigger-sampling-request'. Available: echo, get-annotated-message, get-env, get-header-params, get-resource-links, get-resource-reference, get-structured-content, get-sum, get-tiny-image, gzip-file-as-resource, trigger-list-changed, trigger-log-messages, trigger-long-running-operation, trigger-resource-update, toggle-simulated-logging, toggle-subscriber-updates, trigger-elicitation-request, trigger-multi-step-elicitation, trigger-url-elicitation
+[exit 2]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything --sampling-cmd echo 'forty-two' call trigger-sampling-request --arg prompt=meaning of life?
+LLM sampling result: 
+{
+  "model": "external",
+  "stopReason": "endTurn",
+  "role": "assistant",
+  "content": {
+    "type": "text",
+    "text": "forty-two"
+  }
+}
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything --root /tmp call get-roots-list
+Current MCP Roots (1 total):
+
+1. tmp
+   URI: file:///tmp/
+
+Note: This server demonstrates the roots protocol capability but doesn't actually access files. The roots are provided by the MCP client and can be used by servers that need file system access.
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml -s everything tools --jq length
+19
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml cache status
+everything (profile default, stdio, ttl 10m)
+  tools              19 items    0s old  fresh
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml -s everything describe get-sum
+get-sum
+
+Returns the sum of two numbers
+
+Arguments:
+  --arg a=<number>  (required)
+      First number
+  --arg b=<number>  (required)
+      Second number
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml -s everything call trigger-list-changed --arg list=tools
+Sent notifications/tools/list_changed
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml cache status
+No cached lists (<tmp>/cache).
+[exit 0]
+
+$ mcp2cli --config <tmp>/servers.toml cache clear
+Removed 0 cached server list file(s).
+[exit 0]
+
+$ mcp2cli --stdio npx -y @modelcontextprotocol/server-everything --timeout 3 watch demo://resource/dynamic/text/1 --once
+--- 2026-12-07T01:30:56Z demo://resource/dynamic/text/1 (update 0) ---
+Resource 1: This is a plaintext resource created at 2:30:56 AM
+timed out after 3s with 0 update(s)
+[exit 124]
+
+$ mcp2cli --config <tmp>/servers.toml doctor --all --no-update-check
+mcp2cli
+  PASS  version          mcp2cli 0.4.0 (update check skipped)
+  PASS  config           <tmp>/servers.toml (1 server(s))
+  PASS  credentials file ~/.config/mcp2cli/credentials.toml (not created yet)
+  PASS  cache            <tmp>/cache (0 server list file(s))
+
+server everything
+  PASS  config           stdio: npx
+  PASS  connect          initialize ok in 439 ms: mcp-servers/everything 2.4.1
+  PASS  protocol         2025-11-25
+  PASS  capabilities     prompts, resources, logging, tools, completions
+  PASS  tools            19 tool(s)
+  PASS  cache            ttl 10m; nothing cached yet
+
+10 passed, 0 warning(s), 0 failed, 0 skipped
+[exit 0]
+
+$ mcp2cli --config <tmp>/broken.toml doctor --all --no-update-check
+mcp2cli
+  PASS  version          mcp2cli 0.4.0 (update check skipped)
+  PASS  config           <tmp>/broken.toml (1 server(s))
+  PASS  credentials file ~/.config/mcp2cli/credentials.toml (not created yet)
+  PASS  cache            <tmp>/cache (0 server list file(s))
+
+server broken
+  PASS  config           stdio: /nonexistent/mcp-server
+  FAIL  connect          failed to start '/nonexistent/mcp-server': No such file or directory (os error 2)
+        hint: check that the command is installed and starts an MCP server on stdio
+
+5 passed, 0 warning(s), 1 failed, 0 skipped
+[exit 1]
 
 $ mcp2cli --http http://127.0.0.1:3187/mcp call echo --arg message=over http
 Echo: over http
@@ -188,11 +354,11 @@ $ id=$(mcp2cli --stdio "npx -y @modelcontextprotocol/server-everything" --bg cal
 ID          STATUS       AGE  SERVER                   COMMAND
 <id>        running       Ns  npx -y @modelcontextpro… call trigger-long-running-operation
 
-$ mcp2cli jobs result de48052c1e --wait --timeout 60
+$ mcp2cli jobs result 92893bf4b1 --wait --timeout 60
 Long running operation completed. Duration: 3 seconds, Steps: 3.
 [exit 0]
 
-$ mcp2cli jobs result 480abf77ef --wait -o json --jq .content[0].text
+$ mcp2cli jobs result a8c8ca05f1 --wait -o json --jq .content[0].text
 "The sum of 1 and 2 is 3."
 [exit 0]
 
@@ -200,32 +366,32 @@ $ mcp2cli jobs cancel <id>
 <id> canceled (exit 130)
 
 $ mcp2cli jobs prune --all-finished --dry-run
-would remove de48052c1e
-would remove 480abf77ef
-would remove d7bfb15cda
+would remove 92893bf4b1
+would remove 0239784728
+would remove a8c8ca05f1
 would remove 3 job(s)
 [exit 0]
 
 $ mcp2cli creds set-header X-Api-Key -s everything-http --from-env DEMO_API_KEY
-stored header X-Api-Key for everything-http (default profile); fingerprint 14ebc06d
+stored header X-Api-Key for everything-http (default profile); fingerprint 725dadf3
 
 $ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY   # already stored
   error: header 'x-api-key' is already stored for 'everything-http' (default profile); pass --force to overwrite it
 
 $ mcp2cli creds set-header x-api-key -s everything-http --from-env DEMO_API_KEY --force
-replaced header x-api-key for everything-http (default profile); fingerprint cdda9f99
+replaced header x-api-key for everything-http (default profile); fingerprint 1dd18391
 [exit 0]
 
 $ mcp2cli creds list
 SERVER               PROFILE    TYPE    NAME                     FINGERPRINT SOURCE           UPDATED
-everything-http      default    header  x-api-key                cdda9f99    store            2026-12-06T16:48:04Z
+everything-http      default    header  x-api-key                1dd18391    store            2026-12-07T01:31:06Z
 [exit 0]
 
 $ mcp2cli auth status -s everything-http
 http://127.0.0.1:3187/mcp
   profile: default
   status:  not logged in
-  file:    /tmp/tmp.6xxOECeETV/credentials.toml
+  file:    <tmp>/credentials.toml
   stored headers: x-api-key
 [exit 0]
 
@@ -255,7 +421,7 @@ $ mcp2cli -s everything-http info -o json --jq {sources: .credentialSources}
 
 $ mcp2cli creds list -s everything-http
 SERVER               PROFILE    TYPE    NAME                     FINGERPRINT SOURCE           UPDATED
-everything-http      default    header  token                    1bde7994    store            2026-12-06T16:48:04Z
+everything-http      default    header  token                    7e1e5ac0    store            2026-12-07T01:31:06Z
 everything-http      default    header  Authorization                        store            
 [exit 0]
 

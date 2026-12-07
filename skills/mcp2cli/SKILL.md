@@ -1,6 +1,6 @@
 ---
 name: mcp2cli
-description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, store write-only API keys/tokens per server and profile, and run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks. Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
+description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, store write-only API keys/tokens per server and profile, run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks, answer server elicitation non-interactively (--elicit-json), save images/blobs to files (--save-dir), watch resources, and diagnose setups (mcp2cli doctor). Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
 license: MIT
 compatibility: Requires the mcp2cli CLI (cargo install --git https://github.com/galachad/mcp2cli).
 ---
@@ -25,7 +25,7 @@ mcp2cli --http https://example.com/mcp --header "Authorization: Bearer $TOKEN" t
 mcp2cli -s everything call echo --arg message=hi
 ```
 
-Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60; no limit for background tool calls), `--background`/`--bg` (see [Background jobs](#background-jobs-long-calls)), `--config FILE` or `$MCP2CLI_CONFIG`, `--profile/--account NAME` or `$MCP2CLI_PROFILE` (OAuth account), `--non-interactive` (alias `--no-login`).
+Other global flags: `--env KEY=VALUE` (stdio), `--timeout SECS` (default 60; no limit for background tool calls), `--background`/`--bg` (see [Background jobs](#background-jobs-long-calls)), `--config FILE` or `$MCP2CLI_CONFIG`, `--profile/--account NAME` or `$MCP2CLI_PROFILE` (OAuth account), `--non-interactive` (alias `--no-login`), `--elicit-json` / `--sampling-cmd` / `--root DIR` (server requests, see below), `--refresh` / `--no-cache` (list cache).
 
 ## OAuth (HTTP servers)
 
@@ -88,6 +88,10 @@ env = { GITHUB_TOKEN = { env = "GH_TOKEN" } }   # credential defaults to GITHUB_
 - `[servers.NAME.profiles.P]` can override these tables (env overlays work on stdio servers too).
 - Plain strings still work, including `${VAR}` and `$(command)`.
 
+## Diagnose first: `mcp2cli doctor`
+
+When a server misbehaves (or before first use), run `mcp2cli doctor -s NAME` (or `--all`, or with `--stdio`/`--http`). It checks config, credentials file permissions, where each sourced credential comes from (source only, never the value), OAuth state, spawn/reachability, `initialize` + protocol version, capabilities, tool count and cache, plus whether a newer mcp2cli exists. PASS/WARN/FAIL lines carry `hint:`s; `-o json` gives `{ok, checks, summary}`; exit 1 if anything failed. It never prompts or logs in.
+
 ## Discover
 
 1. `mcp2cli servers` — list named servers (does not connect).
@@ -114,6 +118,41 @@ mcp2cli -s everything call get-sum --arg a=2 --arg b=40.5
 mcp2cli -s everything call get-sum --json-args '{"a": 1, "b": 2}'
 ```
 
+## Server requests: elicitation, sampling, roots
+
+Servers may ask the client for input mid-call. **As an agent you are non-interactive:** an `elicitation/create` request is then *declined* and stderr says `declined because mcp2cli is not interactive (answer in scripts with --elicit-json)`. If the tool needs that input, re-run with answers:
+
+```sh
+mcp2cli -s NAME --elicit-json '{"name": "Ada", "color": "blue"}' call TOOL   # object: used for every request
+mcp2cli -s NAME --elicit-json answers.json call TOOL                         # file; an array answers requests in order
+mcp2cli -s NAME --elicit-json '{"action": "decline"}' call TOOL              # or "cancel"; {"action":"accept"} for URL requests
+```
+
+- Field values are coerced to the requested schema (`"36"` → 36, enum case-insensitive); a missing required field declines. Ask the user for values you do not know; never invent secrets. Never echo secret answers back.
+- URL-mode requests (open a web page) are declined non-interactively; relay the URL from stderr to the user if needed.
+- `--elicit-json -` (stdin) does not work with `--bg`; inline JSON or a file does (inline values are redacted in job metadata).
+- **Sampling** (server asks for an LLM completion): only answered when the user configured `sampling = { command = "…" }` or you pass `--sampling-cmd "…"` (request JSON on stdin, result JSON or plain text out). Otherwise it is rejected with a clear error; do not set one up without the user's consent.
+- **Roots**: `--root DIR` (repeatable) or `roots = [...]` in config answers `roots/list`.
+- Elicitation is always advertised (so elicitation-only tools are listed); sampling and roots only when configured, so some tools only appear in `tools` with `--sampling-cmd` / `--root`.
+
+## Binary results (images, audio, blobs)
+
+`--save-dir DIR` (or `--save` for the cwd) on `call`, `read`, `prompt`, `jobs result` writes binary content to files and prints `saved PATH` on stderr; the output then shows the path (`savedTo`, `size` in JSON) instead of base64. Names come from the URI or `<tool>-image.png` etc., are sanitised (no traversal), and never overwrite (`-2` suffix) unless `--force`. Prefer this over `--json` + manual base64 decoding.
+
+## Watch a resource
+
+```sh
+mcp2cli -s NAME watch URI --count 3 -o json --jq '.contents[0].text'   # initial read + 3 updates
+mcp2cli -s NAME --timeout 30 watch URI --once                          # wait for one change (exit 124 on timeout)
+mcp2cli -s NAME watch URI --interval 5 --count 1                       # poll when the server has no subscriptions
+```
+
+Always bound a watch (`--once`, `--count`, `--timeout`) when running it as an agent; otherwise it runs until Ctrl-C (then it unsubscribes and exits 0). Not available with `--bg`.
+
+## List cache
+
+If the user set `cache_ttl = "10m"` (top level or per server; default 0 = off), `tools`/`describe`/`resources`/`prompts` may be served from `~/.cache/mcp2cli` without contacting the server. Use `--refresh` after the server changed, `--no-cache` to bypass; `mcp2cli cache status` / `cache clear [-s NAME]`. `list_changed` notifications invalidate it automatically.
+
 ## Background jobs (long calls)
 
 Use a background job whenever a tool call may take longer than ~30s, or when you want to keep working while it runs. `--bg` works with any server command (`call`, `read`, `prompt`, `tools`, …):
@@ -131,7 +170,8 @@ mcp2cli jobs rm "$id" ; mcp2cli jobs prune [--older-than 7d | --all-finished]
 
 - Ids are 10 hex chars; any unique prefix works (`jobs result 3fa`).
 - With `-o json`, `--bg` prints the job object (`.id`, `.pid`, `.dir`) instead of the bare id.
-- Background jobs always run **non-interactive**: if OAuth login is needed the job fails with the `mcp2cli auth login …` hint (see `jobs result`/`jobs logs`). Log in first, then start the job.
+- Background jobs always run **non-interactive**: if OAuth login is needed the job fails with the `mcp2cli auth login …` hint (see `jobs result`/`jobs logs`). Log in first, then start the job. Elicitation is declined unless you pass `--elicit-json` (inline or file).
+- `[jobs] max_concurrent = N` (or `$MCP2CLI_MAX_JOBS`) limits running jobs; extra ones show status `queued` and start automatically.
 - Exit codes of `jobs wait` / `jobs result`: the job's own code (0 / 1 tool error / 2 failure), `130` canceled, `124` your `--timeout` expired (job keeps running), `2` lost (worker died) or still running without `--wait`.
 - Job state lives in `~/.local/state/mcp2cli/jobs/<id>/` (`$MCP2CLI_STATE_DIR` to override). Header/env values are redacted in stored argv; results may contain sensitive tool output, so `jobs rm` them when done.
 - **MCP tasks:** if the server supports the 2025-11-25 `tasks` utility for a tool (`execution.taskSupport`), a background call runs as a task (`tasks/get` polling, `tasks/result`, `tasks/cancel` on cancel) and `jobs status` shows the remote task id/status. `jobs status ID --remote` asks an HTTP server directly. In the foreground, `call TOOL --task` uses a task and waits for it; tools with `taskSupport: required` always use one. Servers without tasks get a normal call.
@@ -182,8 +222,9 @@ headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
 | 0 | Success |
 | 1 | The tool returned `isError` (content may still be printed) |
 | 2 | CLI, connection, protocol, config, or jq-filter error |
-| 124 | `jobs wait` / `jobs result --wait` timed out |
-| 130 | The background job was canceled |
+| 1 | (`doctor`) at least one check failed |
+| 124 | `jobs wait` / `jobs result --wait` / `watch --timeout` timed out |
+| 130 | The background job was canceled, or a foreground call was interrupted with Ctrl-C (the server is told to cancel) |
 
 Stdio servers' own stderr is passed through.
 
@@ -192,12 +233,17 @@ Stdio servers' own stderr is passed through.
 - **`no server given`**: pass `--stdio`, `--http`, or `-s`.
 - **Unknown / missing arguments**: run `describe TOOL`; check required fields and types.
 - **HTTP 401 with stored credentials**: the stored value is wrong or expired; ask the user to set it again (`creds set-bearer -s NAME --force`), you cannot read it back.
-- **HTTP 401**: run the printed `mcp2cli auth login …` command (it includes `--profile` when needed), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **403**: the token lacks access or scopes; log in again with the right `scopes`.
+- **HTTP 401**: run the printed `mcp2cli auth login …` command (it includes `--profile` when needed), or add `--header 'Authorization: Bearer …'` / a `$(…)` / `${VAR}` header in config for static tokens. **Other 403**: the token lacks access; check the account.
+- **403 `insufficient_scope`**: interactive runs sign in again for the missing scope automatically; non-interactive ones exit 2 with `mcp2cli auth login … --scope "…"` — ask the user to run it.
+- **`auth logout`** revokes tokens at the server when supported (RFC 7009) and always forgets them locally.
+- **Tool needs input / "declined because mcp2cli is not interactive"**: re-run with `--elicit-json` (see above).
+- **Stale tool list**: `--refresh` (only matters when `cache_ttl` is set).
 - **`does not support Dynamic Client Registration`**: register a client with the provider and set `oauth = { client_id = "…" }` for that server.
 - **Initialize / spawn failed**: check the stdio command is on `PATH`; look at the server's stderr.
 - **`$(…)` failed or timed out**: run the command yourself; confirm it prints only the token to stdout.
 - **Invalid jq filter**: exit 2; quote the filter so the shell does not eat it.
-- **Binary results / images**: text mode summarises them; use `--json` or `-o toon` for the data.
+- **Binary results / images**: text mode summarises them; use `--save-dir DIR` to get files.
+- **Anything else**: `mcp2cli doctor -s NAME`.
 - **Job `lost`**: the worker process died without recording a result; read `mcp2cli jobs logs ID`.
 - **Job failed with a 401 hint**: background jobs never log in interactively; run the printed `auth login` command, then start the job again.
 - Each invocation starts a **fresh session**. There is no legacy HTTP+SSE transport.

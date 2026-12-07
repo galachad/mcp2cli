@@ -32,6 +32,34 @@ run --stdio "$SERVER" call get-sum --arg a=2 --arg b=40.5 -o toon
 run --stdio "$SERVER" tools -o toon --jq '[.[] | {name}]'
 run --stdio "$SERVER" tools --jq '[['
 
+# v0.5: binary results to files, elicitation, sampling, roots, list cache, watch, doctor (isolated dirs).
+WORK=$(mktemp -d)
+export MCP2CLI_CACHE_DIR="$WORK/cache"
+run --stdio "$SERVER" call get-tiny-image --save-dir "$WORK/out"
+file "$WORK/out/get-tiny-image-image.png" | sed "s|$WORK|<tmp>|"
+echo
+run --stdio "$SERVER" call trigger-elicitation-request --jq '.content[0].text'
+run --stdio "$SERVER" --elicit-json '{"name": "Ada", "email": "ada@example.com"}' call trigger-elicitation-request
+run --stdio "$SERVER" call trigger-url-elicitation --arg url=https://example.com/connect --arg errorPath=true
+run --stdio "$SERVER" call trigger-sampling-request --arg prompt=hi
+run --stdio "$SERVER" --sampling-cmd "echo 'forty-two'" call trigger-sampling-request --arg prompt="meaning of life?"
+run --stdio "$SERVER" --root /tmp call get-roots-list
+printf 'cache_ttl = "10m"\n[servers.everything]\nstdio = "%s"\n' "$SERVER" > "$WORK/servers.toml"
+run --config "$WORK/servers.toml" -s everything tools --jq length
+run --config "$WORK/servers.toml" cache status
+run --config "$WORK/servers.toml" -s everything describe get-sum
+run --config "$WORK/servers.toml" -s everything call trigger-list-changed --arg list=tools
+run --config "$WORK/servers.toml" cache status
+run --config "$WORK/servers.toml" cache clear
+# server-everything only sends resource updates after toggle-subscriber-updates in the same session,
+# so this shows the subscribe + initial read + timeout path (exit 124); tests/features.rs covers updates.
+run --stdio "$SERVER" --timeout 3 watch demo://resource/dynamic/text/1 --once
+run --config "$WORK/servers.toml" doctor --all --no-update-check
+printf '[servers.broken]\ncommand = "/nonexistent/mcp-server"\n' > "$WORK/broken.toml"
+run --config "$WORK/broken.toml" doctor --all --no-update-check
+unset MCP2CLI_CACHE_DIR
+rm -rf "$WORK"
+
 # Streamable HTTP: start the same server in HTTP mode on a free port.
 PORT=3187
 PORT=$PORT $SERVER streamableHttp >/tmp/mcp2cli-smoke-http.log 2>&1 &

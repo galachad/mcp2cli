@@ -149,6 +149,10 @@ Other global options (valid before or after the subcommand):
 | `--non-interactive, --no-login` | Never start an OAuth login automatically; fail on HTTP 401 instead |
 | `--timeout <secs>` | Per-request timeout (default 60; background tool calls have no limit unless set). For `jobs wait`/`jobs result --wait`: how long to wait |
 | `--background, --bg` | Run the command as a detached [background job](#background-jobs) and print its id |
+| `--elicit-json <JSON\|FILE\|->` | Pre-supplied answers for server [elicitation](#elicitation-sampling-and-roots) requests |
+| `--sampling-cmd "<command>"` | Answer server [sampling](#sampling) requests with an external command |
+| `--root <DIR>` | Directory offered to the server as a [root](#roots) (repeatable) |
+| `--refresh` / `--no-cache` | Bypass the [list cache](#list-cache) (`--refresh` re-fetches and updates it) |
 
 ### Subcommands
 
@@ -156,22 +160,25 @@ Other global options (valid before or after the subcommand):
 |---------|--------------|
 | `tools` | List tools as `name(arg: type, optional?: type)` plus a description |
 | `describe <tool>` | Full description and argument list of one tool |
-| `call <tool> [--arg k=v]... [--json-args '{...}'] [--task \| --no-task] [--task-ttl SECS]` | Call a tool and print its content (`--task`: run it as an [MCP task](#mcp-tasks)) |
+| `call <tool> [--arg k=v]... [--json-args '{...}'] [--task \| --no-task] [--task-ttl SECS] [--save-dir DIR]` | Call a tool and print its content (`--task`: run it as an [MCP task](#mcp-tasks); `--save-dir`: [write binary content to files](#saving-binary-results)) |
 | `resources` | List resources and resource templates |
-| `read <uri>` | Read a resource |
+| `read <uri> [--save-dir DIR]` | Read a resource |
+| `watch <uri> [--once \| --count N] [--interval SECS] [--no-initial]` | [Watch a resource](#watching-resources) for changes (`resources/subscribe`, or polling) |
 | `prompts` | List prompts |
 | `prompt <name> [--arg k=v]...` | Render a prompt |
 | `info` | Server name, version, negotiated protocol version and capabilities |
 | `servers` | List servers from the config file (doesn't connect) |
-| `auth login [--device] [--profile NAME]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
+| `doctor [-s NAME \| --all] [--no-update-check]` | [Check](#doctor) config, credentials, connectivity, protocol, auth and cache; exit 1 on failure |
+| `cache status` / `cache clear [-s NAME]` | Show or delete [cached lists](#list-cache) |
+| `auth login [--device] [--scope S]... [--profile NAME]` | Sign in to an OAuth-protected HTTP server (see [OAuth](#oauth)) |
 | `auth status [--profile NAME]` | Show stored sign-in state, including profiles (never prints tokens) |
-| `auth logout [--profile NAME] [--all]` | Forget stored tokens and the registered client |
+| `auth logout [--profile NAME] [--all]` | Revoke the tokens at the server (RFC 7009, when supported) and forget them and the registered client |
 | `creds set-header NAME` / `set-bearer` / `set-env NAME` | Store a header / bearer token / stdio env var per server and profile (write-only; see [Stored credentials](#stored-credentials-headers-and-env)) |
 | `creds list` / `unset-header NAME` / `unset-env NAME` / `rm [--all-profiles]` | List what is stored (names + fingerprints, never values) and delete it |
 | `jobs list [--status S,...] [-s NAME]` | List [background jobs](#background-jobs) (alias `jobs ls`) |
 | `jobs status <id> [--remote]` | Job details; `--remote` also queries the server's MCP task |
 | `jobs wait <id> [--timeout SECS]` | Wait for a job; exits with its exit code |
-| `jobs result <id> [--wait]` | Print a finished job's result (honours `-o`/`--json`/`--jq`) |
+| `jobs result <id> [--wait] [--save-dir DIR]` | Print a finished job's result (honours `-o`/`--json`/`--jq`) |
 | `jobs logs <id> [--follow]` | The job's stdout + stderr |
 | `jobs cancel <id> [--grace SECS]` | Cancel cooperatively (MCP cancel), then kill after the grace period |
 | `jobs rm <id>... [--force]` / `jobs prune [--older-than AGE \| --all-finished] [--dry-run]` | Delete jobs |
@@ -257,11 +264,13 @@ A per-server `output = "json"` in `servers.toml` overrides the top-level default
 
 ### Exit codes
 
-* Text content is printed as is. Images/audio are summarised (use `--json` or `-o toon` to get the structured data);
-  embedded resources print their text.
+* Text content is printed as is. Images/audio/blobs are summarised (use `--save-dir DIR` to write them to files, or
+  `--json` / `-o toon` to get the structured data); embedded resources print their text.
 * If a tool has only `structuredContent`, that is printed as JSON in text mode.
 * Exit code `0` on success, `1` if the tool reported `isError`, `2` for CLI, connection, protocol or jq-filter errors.
   `jobs wait` / `jobs result` exit with the job's code, `130` for a canceled job and `124` when `--timeout` expires.
+  Ctrl-C on a foreground call cancels it at the server (`tasks/cancel` or `notifications/cancelled`) and exits `130`.
+  `watch` exits `124` when `--timeout` ends it before `--count` updates; `doctor` exits `1` when a check fails.
 * The stdio server's own stderr is passed through to your terminal.
 
 ## Stored credentials (headers and env)
@@ -384,9 +393,14 @@ $ mcp2cli jobs result 3fa -o json --jq '.content[0].text'   # re-render later in
 
 * `--bg` spawns a detached copy of mcp2cli (own process group on Unix, `DETACHED_PROCESS` on Windows) that runs the
   same command and survives the terminal closing. It prints the job id (or, with `-o json`, the job object).
-* The worker always runs **non-interactive**: it never opens a browser. If OAuth login is needed the job fails
-  with the `mcp2cli auth login …` hint. Sign in first, then start the job.
+* The worker always runs **non-interactive**: it never opens a browser or prompts. If OAuth login is needed the job
+  fails with the `mcp2cli auth login …` hint. Sign in first, then start the job. Elicitation requests are declined
+  unless answered with `--elicit-json` (inline or a file).
 * Background tool calls have no request timeout unless you pass `--timeout`.
+* **Concurrency limit:** `[jobs] max_concurrent = 4` in `servers.toml` (or `$MCP2CLI_MAX_JOBS`) caps how many
+  background jobs run at once; extra jobs wait with status `queued` and start when a slot frees (slots are OS file
+  locks under the state directory, so they are shared by every mcp2cli process and released if a worker crashes).
+  Unset or 0 means no limit. A queued job can be canceled.
 * State is kept in `$MCP2CLI_STATE_DIR`, else `$XDG_STATE_HOME/mcp2cli`, else `~/.local/state/mcp2cli`
   (`%LOCALAPPDATA%\mcp2cli\state` on Windows), one directory per job under `jobs/<id>/`:
   `meta.json` (id, argv, server, profile, pid, timestamps), `state.json` (status `queued|running|succeeded|failed|canceled|lost`,
@@ -413,6 +427,148 @@ utility for `tools/call`. When the server declares `capabilities.tasks.requests.
 * in the foreground, `call TOOL --task` does the same and waits (status changes go to stderr); tools with
   `taskSupport: "required"` always use a task, `--no-task` opts out for `optional` ones;
 * if the server or tool does not support tasks, mcp2cli falls back to a normal call (with a note when `--task` was given).
+
+## Elicitation, sampling and roots
+
+Servers can ask the client for things mid-request. mcp2cli advertises `elicitation` (form and URL) on every
+connection, since it can always answer: by prompting, from `--elicit-json`, or by declining. `sampling` and
+`roots` are advertised only when configured.
+
+### Elicitation
+
+`elicitation/create` (form and URL mode, MCP 2025-11-25):
+
+* **Interactive** (a terminal is attached, or `MCP2CLI_INTERACTIVE=1`): the message is shown and you answer
+  `[Y]es / [d]ecline / [c]ancel`, then one prompt per field of the requested schema (string, number, integer,
+  boolean, enum with numbered choices; required fields first, defaults in `[brackets]`, values validated and
+  coerced). Sensitive fields (`format: password`, `writeOnly`, or names like `password`/`secret`/`token`/`api_key`)
+  are read without echo and shown as `****` in the summary before you confirm. URL mode prints (and offers to open)
+  the URL; the server's `notifications/elicitation/complete` is reported. A `-32042` "URL elicitation required" error
+  is shown as the URL(s) to open before running the command again.
+* **Non-interactive** (agents, CI, `--non-interactive`, background jobs): the request is **declined**, with a note on
+  stderr: `declined because mcp2cli is not interactive (answer in scripts with --elicit-json)`.
+* **Scripted**: `--elicit-json` gives answers up front, as inline JSON, a file, or `-` for stdin (not in background
+  jobs). An object answers every request; an array is consumed one request at a time. Values are coerced to the
+  schema (`"36"` → `36`, enum matched case-insensitively); a missing required field declines with a message.
+  `{"action": "decline"}` / `{"action": "cancel"}` answer explicitly; `{"action": "accept"}` accepts a URL request.
+
+```sh
+mcp2cli -s api --elicit-json '{"name": "Ada", "color": "blue"}' call ask
+mcp2cli -s api --elicit-json answers.json call deploy          # [{"confirm": true}, {"region": "eu"}]
+```
+
+Inline `--elicit-json` values are redacted from stored job metadata, but like any argument they are visible to
+other local processes while mcp2cli runs: put secret answers in a `0600` file, or pipe them with `--elicit-json -`.
+
+### Sampling
+
+mcp2cli has no built-in LLM. `sampling/createMessage` is answered by an external command of your choice, which
+gets the request `params` as JSON on stdin and prints either a result object
+(`{"role":"assistant","content":{"type":"text","text":"…"},"model":"…"}`) or plain text (wrapped as an assistant
+text message, model `external`). `$MCP2CLI_SAMPLING_SERVER` names the requesting server; the command may run for
+up to 300 seconds.
+
+```toml
+sampling = { command = "llm -m gpt-4o-mini" }                # top level, or per server
+[servers.api]
+http = "https://mcp.example.com/mcp"
+sampling = { command = "./my-sampler.sh", confirm = true }
+```
+
+`--sampling-cmd "<command>"` overrides the config. When interactive, mcp2cli shows a summary and asks before each
+run (`confirm = false` never asks; `confirm = true` always asks and rejects the request when not interactive).
+Without a command, sampling is not advertised and requests are rejected with a clear error.
+
+### Roots
+
+`--root DIR` (repeatable) or `roots = ["~/src/project"]` (top level or per server) answers `roots/list` with
+`file://` URIs of those directories. Without roots the capability is not advertised.
+
+## Saving binary results
+
+`--save-dir DIR` (or `--save` for the current directory) on `call`, `read`, `prompt` and `jobs result` writes
+images, audio and blob resources to files. The output shows the path instead of the base64 data (`savedTo` and
+`size` replace `data`/`blob` in JSON output), and each saved path is printed on stderr.
+
+```sh
+$ mcp2cli -s everything call get-tiny-image --save-dir out/
+saved out/get-tiny-image-image.png
+This is a tiny image:
+[image saved to out/get-tiny-image-image.png (image/png, 2938 bytes)]
+$ mcp2cli -s files read file:///report.pdf --save
+```
+
+* Names come from the resource URI (last path segment) or `<tool>-<kind>`, with the extension from the MIME type.
+  They are sanitised: no path separators, `..`, leading dots or control characters, at most 80 characters, so a
+  server cannot write outside DIR.
+* Existing files are never overwritten: `-2`, `-3`, … are appended. `--force` reuses (overwrites) the name.
+
+## List cache
+
+Tool, resource and prompt lists can be cached so `tools`, `describe`, `resources`, `prompts` and argument coercion
+in `call` do not re-list every time (a fresh cached `tools`/`describe` does not even start the server).
+
+```toml
+cache_ttl = "10m"          # top level: seconds or "30s" / "10m" / "2h"; 0 (the default) disables caching
+[servers.slow]
+cache_ttl = "1h"           # per server
+```
+
+* Entries are keyed by server name, profile and URL (or stdio command line), in `$MCP2CLI_CACHE_DIR`, else
+  `$XDG_CACHE_HOME/mcp2cli`, else `~/.cache/mcp2cli` (`%LOCALAPPDATA%\mcp2cli\cache` on Windows), one `0600` file
+  per server under `lists/`. Only list results are stored, never headers, tokens or environment values.
+  Lists fetched with `--sampling-cmd` / `--root` (or their config) are cached separately, because servers may list
+  extra tools for clients that support sampling or roots.
+* `--refresh` fetches again and updates the cache; `--no-cache` neither reads nor writes it.
+* A `notifications/{tools,resources,prompts}/list_changed` from the server drops that list.
+* `call` re-lists when the tool is not in the cached list.
+* `mcp2cli cache status [-s NAME] [-o json]` shows age and freshness; `mcp2cli cache clear [-s NAME [--profile P]]` deletes.
+
+## Watching resources
+
+```sh
+mcp2cli -s app watch app://status                        # Ctrl-C to stop
+mcp2cli -s app watch app://status --count 3 -o json --jq '.contents[0].text'
+mcp2cli -s app --timeout 60 watch file:///log.txt --interval 5   # poll every 5s
+```
+
+`watch` sends `resources/subscribe`, prints the current contents, then re-reads and prints the resource on every
+`notifications/resources/updated` (text mode: a `--- <UTC time> <uri> (update N) ---` header; JSON/TOON/`--jq`:
+one `{time, uri, update, contents}` object per event). `--once` / `--count N` stop after N updates (the initial
+read is update 0), `--no-initial` skips it, `--timeout SECS` limits the whole watch (exit 124 if it ends before
+`--count`). On Ctrl-C (or when done) it sends `resources/unsubscribe` and exits 0. Over HTTP the notifications come
+on the GET event stream (or within POST responses when the server refuses it). If the server does not support
+subscriptions, `watch` fails with a hint, or polls with `--interval SECS` and prints only when the contents change.
+Not available with `--bg`.
+
+## Doctor
+
+```sh
+$ mcp2cli doctor -s api
+mcp2cli
+  PASS  version          mcp2cli 0.5.0 (latest: 0.5.0)
+  PASS  config           /home/me/.config/mcp2cli/servers.toml (3 server(s))
+  PASS  credentials file /home/me/.config/mcp2cli/credentials.toml
+  PASS  cache            /home/me/.cache/mcp2cli (1 server list file(s))
+
+server api
+  PASS  config           http: https://mcp.example.com/mcp
+  PASS  credentials      Authorization <- store 'token'
+  PASS  auth             access token expired; a refresh token is stored and will be used
+  PASS  connect          initialize ok in 212 ms: example 1.4.2
+  PASS  protocol         2025-11-25
+  PASS  capabilities     tools, resources, prompts
+  PASS  tools            14 tool(s)
+  PASS  cache            off (set cache_ttl to enable)
+```
+
+`doctor` checks the config, the credentials file (permissions), the cache directory, and per server: where each
+sourced credential comes from (the source only, never the value), the OAuth state (expiry, refresh token), spawn or
+reachability, `initialize` and the negotiated protocol, capabilities, tool count and cache state. It never starts a
+login or prompts. Failures and warnings come with a `hint:`. `-s NAME`, `--stdio`/`--http`, or `--all` (default:
+every configured server); `-o json` gives `{ok, checks, summary}`; exit code 1 when anything failed. The version
+check asks GitHub for the latest release with a short timeout and is skipped offline, with `--no-update-check` or
+`MCP2CLI_NO_UPDATE_CHECK=1`.
 
 ## Config file
 
@@ -506,9 +662,18 @@ How it works:
    prints a URL and a code, then polls. Needs a server that advertises `device_authorization_endpoint`.
 5. Every authorization and token request carries the `resource` parameter ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707))
    set to the MCP server URL. Scopes: `oauth.scopes` from the config, else the `scope` of the 401 challenge, else the
-   resource metadata's `scopes_supported`, else none.
+   resource metadata's `scopes_supported`, else none. `auth login --scope S` (repeatable) adds scopes to these and
+   to the ones already granted.
+   When the resource metadata lists several `authorization_servers`, the first one whose metadata can be fetched is
+   used (with a note when it is not the first); `oauth.auth_server` pins one.
 6. **Refresh.** Expired access tokens are renewed with the refresh token (rotated refresh tokens are saved). If the
    server rejects a token, or the refresh token is dead, mcp2cli logs in again (interactive) or tells you to.
+7. **Step-up.** An HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"` starts a new
+   sign-in for the union of the granted and the required scopes, then retries once (interactive). Non-interactive,
+   mcp2cli exits 2 with the exact `mcp2cli auth login … --scope "…"` command to run.
+8. **Revocation.** `auth logout` revokes the refresh and access tokens at the authorization server's
+   `revocation_endpoint` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) when it has one, then deletes them
+   locally. If revocation fails the tokens are still forgotten locally (with a warning).
 
 An explicit `Authorization` header (`--header`, or `headers` in the config) always wins: OAuth is then not used at all.
 OAuth endpoints must be HTTPS (plain HTTP is only accepted for localhost, for development).
@@ -565,49 +730,58 @@ headers = { X-Account = "home" }
 Tokens, registered clients and [stored headers/env](#stored-credentials-headers-and-env) live in `~/.config/mcp2cli/credentials.toml` (next to `servers.toml`; the `credentials`
 config key or `$MCP2CLI_CREDENTIALS` override the path, the environment variable winning). The file is keyed by server
 URL (or `profile::URL` for a named profile), written atomically with mode `0600`, and kept separate from `servers.toml` so you can share the latter.
-Stored headers/env are kept under `[static."<server>"."<profile>"]` in the same file. `mcp2cli auth status` never prints tokens. `auth logout` deletes the entry (tokens and registered client) locally.
+Stored headers/env are kept under `[static."<server>"."<profile>"]` in the same file. `mcp2cli auth status` never prints tokens. `auth logout` revokes the tokens (when the server supports RFC 7009) and deletes the entry (tokens and registered client) locally.
 
 Environment variables: `MCP2CLI_CREDENTIALS` (credentials path), `MCP2CLI_PROFILE` (default profile), `MCP2CLI_BROWSER` / `BROWSER` (browser command; the
-URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login; overrides config `interactive`).
+URL is appended), `MCP2CLI_INTERACTIVE=1|0` (force or forbid on-demand login and prompts; overrides config `interactive`),
+`MCP2CLI_CACHE_DIR` (list cache), `MCP2CLI_STATE_DIR` (background jobs), `MCP2CLI_MAX_JOBS` (job concurrency),
+`MCP2CLI_NO_UPDATE_CHECK=1` (doctor).
 
 ## Protocol notes
 
 * JSON-RPC 2.0, MCP protocol version `2025-11-25` (the server may negotiate an older one).
 * Tasks (`tasks/get`, `tasks/result`, `tasks/cancel`) for `tools/call`; cancellation via `notifications/cancelled`.
-* stdio: newline-delimited JSON. Server-to-client `ping` is answered; other server requests
-  (sampling, roots, elicitation) get a "method not found" error.
+* stdio: newline-delimited JSON. Server-to-client requests are answered while waiting for a response: `ping`,
+  `elicitation/create`, `sampling/createMessage` and `roots/list` (see [above](#elicitation-sampling-and-roots));
+  anything else gets "method not found". Time spent answering does not count against `--timeout`.
+* Notifications handled: `notifications/{tools,resources,prompts}/list_changed` (cache invalidation),
+  `notifications/resources/updated` (`watch`), `notifications/elicitation/complete`.
 * Streamable HTTP: `POST` with `Accept: application/json, text/event-stream`; both JSON and SSE responses are handled,
   `Mcp-Session-Id` and `MCP-Protocol-Version` headers are sent after initialization, and the session is closed with `DELETE`.
+  Server requests inside an SSE response are answered with a separate `POST`; `watch` opens the `GET` event stream.
 * Paginated `*/list` calls follow `nextCursor` automatically.
 
 ## Limitations
 
-* OAuth: no token revocation on `auth logout` (tokens are only forgotten locally); no `private_key_jwt` /
-  mTLS client authentication; only the first listed authorization server is used; the loopback redirect and
-  the device grant need a server that allows them (some require a pre-registered `client_id`, see [OAuth](#oauth)).
-  Step-up authorization (`insufficient_scope`, HTTP 403) is not automated: run `auth login` again with `scopes` set.
+* OAuth: no `private_key_jwt` / mTLS client authentication; the loopback redirect and the device grant need a server
+  that allows them (some require a pre-registered `client_id`, see [OAuth](#oauth)). Step-up is retried once per
+  command and only for OAuth tokens mcp2cli manages (not for an explicit `Authorization` header).
 * Each invocation starts a fresh session (spawns the stdio server / initializes HTTP again).
 * The legacy HTTP+SSE transport (pre-2025-03) is not supported.
-* Server-initiated features (sampling, roots, elicitation, subscriptions, progress/log notifications) are not handled.
+* Progress and log notifications are not displayed. Sampling needs an external command (no built-in LLM; tool use in
+  sampling requests is passed through to that command as is). Roots are static (no `roots/list_changed`). Elicitation
+  prompts read one line per field (no multi-line values, no nested objects).
+* `watch` follows one URI per command; polling compares the full contents each time.
+* List cache: keyed by server, profile and URL, not by credentials, so two accounts on one profile share it; resource
+  templates are cached with resources.
 * Stored credentials: write-only by design (to change one, set it again with `--force`); no OS keychain integration (the
   file is plain text with mode `0600`); keyed by server name or exact URL (a trailing slash makes a different key); the
   hidden prompt reads one line (use `--stdin` for anything else); orphaned entries of servers removed from the config
   are still listed by `creds list` and removable with `creds rm -s NAME`. Sourced config entries (`store` then `env`)
   have no server-level shortcut (declare each header/env); `format` is a single `{}` replacement, not a general template
   language; a background job sees only the environment it inherited when it was started.
-* Image/audio/binary results are not written to files; use `--json` and decode the base64 yourself.
-* Background jobs: liveness is checked by pid, so a reused pid can briefly make a dead job look alive; there is no
-  job queue or concurrency limit (each `--bg` starts a worker right away); a stdio server lives inside its job, so
+* Background jobs: liveness is checked by pid, so a reused pid can briefly make a dead job look alive; queued jobs
+  start in no particular order (whichever worker grabs a free slot first); a stdio server lives inside its job, so
   `jobs status --remote` only works for HTTP servers, and reconnecting uses config headers / stored OAuth tokens
-  (CLI `--header` values are not stored). Tasks: `input_required` is handled by calling `tasks/result`, but
-  elicitation/sampling requests from the server are still answered with "method not found"; no `tasks/list` command.
+  (CLI `--header` values are not stored). Tasks: `input_required` is handled by calling `tasks/result` (server
+  requests arriving there are answered like any other); no `tasks/list` command.
 
 ## Development
 
 ```sh
 cargo build --release
 cargo clippy --all-targets -- -D warnings
-cargo build --examples && cargo test   # unit + e2e tests (mock stdio / HTTP / OAuth servers, background jobs, MCP tasks)
+cargo build --examples && cargo test   # unit + e2e tests (mock stdio / HTTP / OAuth servers, jobs, tasks, elicitation, watch, …)
 ./scripts/smoke.sh         # needs node/npx: runs against @modelcontextprotocol/server-everything
 shellcheck -s sh install.sh
 ./scripts/test-install.sh  # installs into a throwaway HOME for each harness
