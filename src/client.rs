@@ -1,12 +1,15 @@
 //! A small MCP client: JSON-RPC 2.0 over stdio or Streamable HTTP.
 
 use crate::config::Target;
+use crate::serverreq::Hooks;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 
@@ -28,6 +31,23 @@ impl std::fmt::Display for AuthRequired {
 
 impl std::error::Error for AuthRequired {}
 
+/// The server answered HTTP 403 with `error="insufficient_scope"` (step-up authorization).
+#[derive(Debug, Clone)]
+pub struct InsufficientScope {
+    /// Scopes the server says are needed (`scope` parameter of the challenge), if any.
+    pub scope: Option<String>,
+    pub www_authenticate: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for InsufficientScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InsufficientScope {}
+
 pub struct Client {
     transport: Transport,
     next_id: u64,
@@ -40,6 +60,68 @@ pub struct Client {
     pub inflight_request: Option<u64>,
     /// The remote task id of a task-augmented call that has not finished yet.
     pub current_task: Option<String>,
+    /// Client-side features (elicitation, sampling, roots) and what the server told us.
+    pub session: Session,
+}
+
+/// Everything that happens "around" requests: answering server-initiated requests and
+/// remembering notifications.
+pub struct Session {
+    pub hooks: Hooks,
+    /// `tools`, `resources`, `prompts` for each `notifications/*/list_changed` seen.
+    pub list_changed: BTreeSet<String>,
+    /// `params` of `notifications/resources/updated` not consumed yet.
+    pub updates: VecDeque<Value>,
+}
+
+impl Session {
+    fn new(hooks: Hooks) -> Self {
+        Session {
+            hooks,
+            list_changed: BTreeSet::new(),
+            updates: VecDeque::new(),
+        }
+    }
+
+    fn on_notification(&mut self, msg: &Value) {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "notifications/tools/list_changed" => {
+                self.list_changed.insert("tools".into());
+            }
+            "notifications/resources/list_changed" => {
+                self.list_changed.insert("resources".into());
+            }
+            "notifications/prompts/list_changed" => {
+                self.list_changed.insert("prompts".into());
+            }
+            "notifications/resources/updated" => {
+                self.updates
+                    .push_back(msg.get("params").cloned().unwrap_or(Value::Null));
+            }
+            "notifications/elicitation/complete" => {
+                let id = msg
+                    .pointer("/params/elicitationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                eprintln!("note: the server reports that elicitation {id} is complete");
+            }
+            _ => {}
+        }
+    }
+
+    /// Answer one server-to-client request; returns the JSON-RPC response to send back and
+    /// how long answering took (time spent waiting for the user does not count as a timeout).
+    async fn answer(&mut self, id: &Value, method: &str, params: &Value) -> (Value, Duration) {
+        let started = Instant::now();
+        let reply = match self.hooks.handle(method, params).await {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            }
+        };
+        (reply, started.elapsed())
+    }
 }
 
 enum Transport {
@@ -50,7 +132,8 @@ enum Transport {
 struct Stdio {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// Lines read from the server's stdout by a background task (closed on EOF).
+    rx: mpsc::UnboundedReceiver<String>,
 }
 
 struct Http {
@@ -59,6 +142,47 @@ struct Http {
     headers: HeaderMap,
     session_id: Option<String>,
     protocol_version: Option<String>,
+    /// Messages from the standalone GET event stream, once opened.
+    stream_rx: Option<mpsc::UnboundedReceiver<Value>>,
+}
+
+/// A request deadline that can be pushed back while the user answers a server request.
+struct Deadline {
+    end: Option<Instant>,
+    method: String,
+    limit: Option<Duration>,
+}
+
+impl Deadline {
+    fn new(method: &str, limit: Option<Duration>) -> Self {
+        Deadline {
+            end: limit.map(|l| Instant::now() + l),
+            method: method.to_string(),
+            limit,
+        }
+    }
+
+    fn extend(&mut self, by: Duration) {
+        if let Some(e) = &mut self.end {
+            *e += by;
+        }
+    }
+
+    async fn run<F: std::future::Future>(&self, fut: F) -> Result<F::Output> {
+        match self.end {
+            None => Ok(fut.await),
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                tokio::time::timeout(left, fut).await.map_err(|_| {
+                    anyhow!(
+                        "timed out after {}s waiting for '{}'",
+                        self.limit.map(|l| l.as_secs()).unwrap_or(0),
+                        self.method
+                    )
+                })
+            }
+        }
+    }
 }
 
 /// Incremental Server-Sent-Events parser; yields the `data` payload of each complete event.
@@ -92,31 +216,56 @@ impl SseParser {
 enum Incoming {
     /// The response we are waiting for.
     Response(Value),
-    /// Something else (notification, other response); nothing to do.
-    Ignore,
+    /// A notification (or a response to something else).
+    Notification(Value),
     /// A server-to-client request we must answer.
-    ServerRequest { id: Value, method: String },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
 }
 
-fn classify(msg: &Value, want_id: u64) -> Incoming {
+fn classify(msg: &Value, want_id: Option<u64>) -> Incoming {
     let id = msg.get("id");
     let method = msg.get("method").and_then(Value::as_str);
     match (id, method) {
-        (Some(id), Some(m)) => Incoming::ServerRequest {
+        (Some(id), Some(m)) if !id.is_null() => Incoming::ServerRequest {
             id: id.clone(),
             method: m.to_string(),
+            params: msg.get("params").cloned().unwrap_or(Value::Null),
         },
-        (Some(id), None) if id.as_u64() == Some(want_id) => Incoming::Response(msg.clone()),
-        _ => Incoming::Ignore,
+        (Some(id), None) if want_id.is_some() && id.as_u64() == want_id => {
+            Incoming::Response(msg.clone())
+        }
+        _ => Incoming::Notification(msg.clone()),
     }
 }
 
-fn reply_to_server_request(id: &Value, method: &str) -> Value {
-    if method == "ping" {
-        json!({"jsonrpc": "2.0", "id": id, "result": {}})
-    } else {
-        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("mcp2cli does not support '{method}'")}})
+/// Split a decoded JSON-RPC payload (single message or batch) into messages.
+fn messages(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(a) => a,
+        v => vec![v],
     }
+}
+
+/// MCP 2025-11-25 `URLElicitationRequiredError`.
+const URL_ELICITATION_REQUIRED: i64 = -32042;
+
+/// Readable text for a `-32042` error: the URLs to open before retrying.
+fn url_elicitation_required(msg: &str, data: Option<&Value>) -> Option<String> {
+    let items = data?.get("elicitations")?.as_array()?;
+    let mut out = format!("the server needs you to open a web page first: {msg}");
+    for e in items {
+        let url = e.get("url").and_then(Value::as_str)?;
+        out.push_str(&format!("\n  open: {url}"));
+        if let Some(m) = e.get("message").and_then(Value::as_str) {
+            out.push_str(&format!("\n        ({m})"));
+        }
+    }
+    out.push_str("\n  hint: complete it in a browser, then run the same command again");
+    Some(out)
 }
 
 fn into_result(resp: Value) -> Result<Value> {
@@ -126,6 +275,11 @@ fn into_result(resp: Value) -> Result<Value> {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("unknown error");
+        if code == URL_ELICITATION_REQUIRED {
+            if let Some(text) = url_elicitation_required(msg, err.get("data")) {
+                bail!("{text}");
+            }
+        }
         match err.get("data") {
             Some(d) => bail!("server error {code}: {msg} ({d})"),
             None => bail!("server error {code}: {msg}"),
@@ -138,7 +292,7 @@ fn into_result(resp: Value) -> Result<Value> {
 
 impl Client {
     /// Connect and perform the MCP `initialize` handshake.
-    pub async fn connect(target: &Target, timeout: Duration) -> Result<Self> {
+    pub async fn connect(target: &Target, timeout: Duration, hooks: Hooks) -> Result<Self> {
         let transport = match target {
             Target::Stdio { program, args, env } => {
                 let mut cmd = Command::new(program);
@@ -154,11 +308,16 @@ impl Client {
                     .with_context(|| format!("failed to start '{program}'"))?;
                 let stdin = child.stdin.take().context("no stdin")?;
                 let stdout = BufReader::new(child.stdout.take().context("no stdout")?);
-                Transport::Stdio(Stdio {
-                    child,
-                    stdin,
-                    stdout,
-                })
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let mut lines = stdout.lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Transport::Stdio(Stdio { child, stdin, rx })
             }
             Target::Http { url, headers, .. } => {
                 let mut map = HeaderMap::new();
@@ -179,6 +338,7 @@ impl Client {
                     headers: map,
                     session_id: None,
                     protocol_version: None,
+                    stream_rx: None,
                 })
             }
         };
@@ -191,18 +351,20 @@ impl Client {
             protocol_version: String::new(),
             inflight_request: None,
             current_task: None,
+            session: Session::new(hooks),
         };
         c.initialize().await?;
         Ok(c)
     }
 
     async fn initialize(&mut self) -> Result<()> {
+        let caps = self.session.hooks.capabilities();
         let result = self
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": caps,
                     "clientInfo": {"name": "mcp2cli", "version": env!("CARGO_PKG_VERSION")}
                 }),
             )
@@ -218,6 +380,13 @@ impl Client {
         if let Transport::Http(h) = &mut self.transport {
             h.protocol_version = Some(self.protocol_version.clone());
         }
+        let name = self
+            .server_info
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("the server")
+            .to_string();
+        self.session.hooks.server_name = name;
         self.notify("notifications/initialized", None).await
     }
 
@@ -228,6 +397,8 @@ impl Client {
     }
 
     /// Send a request and wait for its response `result`; `None` waits forever.
+    /// Time spent answering server requests (e.g. the user filling in an elicitation form)
+    /// does not count against the timeout.
     pub async fn request_with_timeout(
         &mut self,
         method: &str,
@@ -238,17 +409,16 @@ impl Client {
         self.next_id += 1;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.inflight_request = Some(id);
-        let fut = async {
-            match &mut self.transport {
-                Transport::Stdio(s) => s.request(&msg, id).await,
-                Transport::Http(h) => h.request(&msg, id).await,
+        let mut deadline = Deadline::new(method, timeout);
+        let resp = match &mut self.transport {
+            Transport::Stdio(s) => {
+                s.request(&msg, id, &mut self.session, &mut deadline)
+                    .await?
             }
-        };
-        let resp = match timeout {
-            Some(t) => tokio::time::timeout(t, fut).await.map_err(|_| {
-                anyhow!("timed out after {}s waiting for '{method}'", t.as_secs())
-            })??,
-            None => fut.await?,
+            Transport::Http(h) => {
+                h.request(&msg, id, &mut self.session, &mut deadline)
+                    .await?
+            }
         };
         self.inflight_request = None;
         into_result(resp)
@@ -266,6 +436,11 @@ impl Client {
         self.capabilities
             .pointer("/tasks/cancel")
             .is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether the server supports `resources/subscribe`.
+    pub fn supports_subscribe(&self) -> bool {
+        self.capabilities.pointer("/resources/subscribe") == Some(&Value::Bool(true))
     }
 
     /// Call a tool as an MCP task: create it, poll `tasks/get` until it is terminal (or needs
@@ -326,6 +501,7 @@ impl Client {
             Ok(v) => Ok(v),
         }
     }
+
     pub async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()> {
         let mut msg = json!({"jsonrpc": "2.0", "method": method});
         if let Some(p) = params {
@@ -334,6 +510,68 @@ impl Client {
         match &mut self.transport {
             Transport::Stdio(s) => s.send(&msg).await,
             Transport::Http(h) => h.notify(&msg).await,
+        }
+    }
+
+    /// Open the channel for server-initiated messages outside of requests. Stdio servers
+    /// always have one; for HTTP this opens the optional GET event stream. Returns false if
+    /// the server does not offer one (HTTP 405).
+    pub async fn open_server_stream(&mut self) -> Result<bool> {
+        match &mut self.transport {
+            Transport::Stdio(_) => Ok(true),
+            Transport::Http(h) => h.open_stream().await,
+        }
+    }
+
+    /// Wait up to `wait` for the next notification from the server, answering any server
+    /// requests that arrive meanwhile. `Ok(None)` on timeout.
+    pub async fn next_notification(&mut self, wait: Duration) -> Result<Option<Value>> {
+        let end = Instant::now() + wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let msg = match &mut self.transport {
+                Transport::Stdio(s) => match tokio::time::timeout(left, s.rx.recv()).await {
+                    Err(_) => return Ok(None),
+                    Ok(None) => bail!("the server closed the connection"),
+                    Ok(Some(line)) => match serde_json::from_str::<Value>(line.trim()) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    },
+                },
+                Transport::Http(h) => {
+                    let Some(rx) = h.stream_rx.as_mut() else {
+                        tokio::time::sleep(left).await;
+                        return Ok(None);
+                    };
+                    match tokio::time::timeout(left, rx.recv()).await {
+                        Err(_) => return Ok(None),
+                        Ok(None) => bail!("the server closed its event stream"),
+                        Ok(Some(v)) => v,
+                    }
+                }
+            };
+            for m in messages(msg) {
+                match classify(&m, None) {
+                    Incoming::ServerRequest { id, method, params } => {
+                        let (reply, _) = self.session.answer(&id, &method, &params).await;
+                        match &mut self.transport {
+                            Transport::Stdio(s) => s.send(&reply).await?,
+                            Transport::Http(h) => {
+                                let _ = h.builder().json(&reply).send().await;
+                            }
+                        }
+                    }
+                    Incoming::Notification(n) | Incoming::Response(n) => {
+                        if n.get("method").is_some() {
+                            self.session.on_notification(&n);
+                            return Ok(Some(n));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -399,14 +637,18 @@ impl Stdio {
         Ok(())
     }
 
-    async fn request(&mut self, msg: &Value, id: u64) -> Result<Value> {
+    async fn request(
+        &mut self,
+        msg: &Value,
+        id: u64,
+        session: &mut Session,
+        deadline: &mut Deadline,
+    ) -> Result<Value> {
         self.send(msg).await?;
-        let mut line = String::new();
         loop {
-            line.clear();
-            if self.stdout.read_line(&mut line).await? == 0 {
+            let Some(line) = deadline.run(self.rx.recv()).await? else {
                 bail!("server closed the connection before responding");
-            }
+            };
             let text = line.trim();
             if text.is_empty() {
                 continue;
@@ -415,18 +657,16 @@ impl Stdio {
             let Ok(value) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
-            let items = match value {
-                Value::Array(a) => a,
-                v => vec![v],
-            };
             let mut found = None;
-            for m in items {
-                match classify(&m, id) {
+            for m in messages(value) {
+                match classify(&m, Some(id)) {
                     Incoming::Response(r) => found = Some(r),
-                    Incoming::ServerRequest { id, method } => {
-                        self.send(&reply_to_server_request(&id, &method)).await?;
+                    Incoming::ServerRequest { id, method, params } => {
+                        let (reply, took) = session.answer(&id, &method, &params).await;
+                        deadline.extend(took);
+                        self.send(&reply).await?;
                     }
-                    Incoming::Ignore => {}
+                    Incoming::Notification(n) => session.on_notification(&n),
                 }
             }
             if let Some(r) = found {
@@ -473,9 +713,28 @@ impl Http {
                 ),
             }
             .into()),
-            403 => bail!(
-                "HTTP {status}: access denied (check your credentials and scopes). {body}"
-            ),
+            403 => {
+                let params = www_authenticate
+                    .as_deref()
+                    .map(crate::oauth::parse_www_authenticate)
+                    .unwrap_or_default();
+                if params.get("error").map(String::as_str) == Some("insufficient_scope") {
+                    let scope = params.get("scope").cloned();
+                    return Err(InsufficientScope {
+                        message: format!(
+                            "HTTP {status}: the token lacks a required scope{}",
+                            scope
+                                .as_deref()
+                                .map(|s| format!(" (the server asks for: {s})"))
+                                .unwrap_or_default()
+                        ),
+                        scope,
+                        www_authenticate: www_authenticate.unwrap_or_default(),
+                    }
+                    .into());
+                }
+                bail!("HTTP {status}: access denied (check your credentials and scopes). {body}")
+            }
             _ => bail!("HTTP {status}: {body}"),
         }
     }
@@ -491,12 +750,16 @@ impl Http {
         Ok(())
     }
 
-    async fn request(&mut self, msg: &Value, id: u64) -> Result<Value> {
-        let resp = self
-            .builder()
-            .json(msg)
-            .send()
-            .await
+    async fn request(
+        &mut self,
+        msg: &Value,
+        id: u64,
+        session: &mut Session,
+        deadline: &mut Deadline,
+    ) -> Result<Value> {
+        let resp = deadline
+            .run(self.builder().json(msg).send())
+            .await?
             .context("HTTP request failed")?;
         let resp = Self::check(resp).await?;
         if let Some(sid) = resp
@@ -513,44 +776,99 @@ impl Http {
             .is_some_and(|v| v.starts_with("text/event-stream"));
 
         if !is_sse {
-            let body = resp.text().await?;
+            let body = deadline.run(resp.text()).await??;
             let value: Value = serde_json::from_str(&body).with_context(|| {
                 format!(
                     "server returned invalid JSON: {}",
                     body.chars().take(200).collect::<String>()
                 )
             })?;
-            let items = match value {
-                Value::Array(a) => a,
-                v => vec![v],
-            };
-            for m in items {
-                if let Incoming::Response(r) = classify(&m, id) {
-                    return Ok(r);
+            let mut found = None;
+            for m in messages(value) {
+                match classify(&m, Some(id)) {
+                    Incoming::Response(r) => found = Some(r),
+                    Incoming::Notification(n) => session.on_notification(&n),
+                    Incoming::ServerRequest { .. } => {}
                 }
             }
-            bail!("server response did not contain a reply to request {id}");
+            return found
+                .ok_or_else(|| anyhow!("server response did not contain a reply to request {id}"));
         }
 
         let mut resp = resp;
         let mut parser = SseParser::default();
-        while let Some(chunk) = resp.chunk().await.context("error reading event stream")? {
+        while let Some(chunk) = deadline
+            .run(resp.chunk())
+            .await?
+            .context("error reading event stream")?
+        {
             for data in parser.feed(&chunk) {
-                let Ok(m) = serde_json::from_str::<Value>(&data) else {
+                let Ok(v) = serde_json::from_str::<Value>(&data) else {
                     continue;
                 };
-                match classify(&m, id) {
-                    Incoming::Response(r) => return Ok(r),
-                    Incoming::ServerRequest { id, method } => {
-                        let reply = reply_to_server_request(&id, &method);
-                        // Best effort: answer on a separate POST.
-                        let _ = self.builder().json(&reply).send().await;
+                for m in messages(v) {
+                    match classify(&m, Some(id)) {
+                        Incoming::Response(r) => return Ok(r),
+                        Incoming::ServerRequest { id, method, params } => {
+                            let (reply, took) = session.answer(&id, &method, &params).await;
+                            deadline.extend(took);
+                            // The answer goes back on a separate POST.
+                            match self.builder().json(&reply).send().await {
+                                Ok(r) => {
+                                    if let Err(e) = Self::check(r).await {
+                                        eprintln!("warning: could not answer '{method}': {e:#}");
+                                    }
+                                }
+                                Err(e) => eprintln!("warning: could not answer '{method}': {e}"),
+                            }
+                        }
+                        Incoming::Notification(n) => session.on_notification(&n),
                     }
-                    Incoming::Ignore => {}
                 }
             }
         }
         bail!("event stream ended without a response to request {id}")
+    }
+
+    /// Open the standalone GET event stream (server-initiated messages).
+    async fn open_stream(&mut self) -> Result<bool> {
+        if self.stream_rx.is_some() {
+            return Ok(true);
+        }
+        let mut req = self
+            .client
+            .get(&self.url)
+            .headers(self.headers.clone())
+            .header("Accept", "text/event-stream");
+        if let Some(sid) = &self.session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        if let Some(v) = &self.protocol_version {
+            req = req.header("MCP-Protocol-Version", v);
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
+            .await
+            .map_err(|_| anyhow!("timed out opening the server's event stream"))?
+            .context("HTTP request failed")?;
+        if resp.status().as_u16() == 405 {
+            return Ok(false);
+        }
+        let mut resp = Self::check(resp).await?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut parser = SseParser::default();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                for data in parser.feed(&chunk) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        if tx.send(v).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        self.stream_rx = Some(rx);
+        Ok(true)
     }
 }
 
@@ -572,6 +890,15 @@ pub fn tool_task_support(tool: &Value) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_elicitation_required_is_readable() {
+        let resp = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32042, "message": "Needs auth",
+            "data": {"elicitations": [{"mode": "url", "url": "https://x.example/a", "message": "Open it", "elicitationId": "e1"}]}}});
+        let e = into_result(resp).unwrap_err().to_string();
+        assert!(e.contains("open: https://x.example/a"), "{e}");
+        assert!(e.contains("run the same command again"), "{e}");
+    }
+
     use super::*;
 
     #[test]
@@ -603,12 +930,25 @@ mod tests {
     #[test]
     fn classify_messages() {
         let resp = json!({"jsonrpc":"2.0","id":3,"result":{}});
-        assert!(matches!(classify(&resp, 3), Incoming::Response(_)));
-        assert!(matches!(classify(&resp, 4), Incoming::Ignore));
+        assert!(matches!(classify(&resp, Some(3)), Incoming::Response(_)));
+        assert!(matches!(
+            classify(&resp, Some(4)),
+            Incoming::Notification(_)
+        ));
         let note = json!({"jsonrpc":"2.0","method":"notifications/progress"});
-        assert!(matches!(classify(&note, 1), Incoming::Ignore));
+        assert!(matches!(
+            classify(&note, Some(1)),
+            Incoming::Notification(_)
+        ));
         let req = json!({"jsonrpc":"2.0","id":0,"method":"ping"});
-        assert!(matches!(classify(&req, 0), Incoming::ServerRequest { .. }));
+        assert!(matches!(
+            classify(&req, Some(0)),
+            Incoming::ServerRequest { .. }
+        ));
+        assert!(matches!(
+            classify(&req, None),
+            Incoming::ServerRequest { .. }
+        ));
     }
 
     #[test]
@@ -620,18 +960,6 @@ mod tests {
         assert_eq!(
             into_result(json!({"id":1,"result":{"ok":true}})).unwrap(),
             json!({"ok":true})
-        );
-    }
-
-    #[test]
-    fn server_request_replies() {
-        assert_eq!(
-            reply_to_server_request(&json!(7), "ping")["result"],
-            json!({})
-        );
-        assert_eq!(
-            reply_to_server_request(&json!(7), "sampling/createMessage")["error"]["code"],
-            json!(-32601)
         );
     }
 }

@@ -21,8 +21,54 @@ pub struct Config {
     /// When `false`, never start an on-demand OAuth login (overridden by
     /// `--non-interactive` / `$MCP2CLI_INTERACTIVE`). Default: follow the terminal.
     pub interactive: Option<bool>,
+    /// How long tool/resource/prompt lists are cached (e.g. "10m"; 0 disables). Default: 0.
+    pub cache_ttl: Option<Ttl>,
+    /// Default sampling command for every server (see `SamplingEntry`).
+    pub sampling: Option<SamplingEntry>,
+    /// Default roots offered to every server (directories).
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// Background job settings.
+    #[serde(default)]
+    pub jobs: JobsEntry,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
+}
+
+/// A duration in the config: `"10m"`, `"90s"`, `"0"`, or a number of seconds.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum Ttl {
+    Secs(u64),
+    Text(String),
+}
+
+impl Ttl {
+    pub fn duration(&self) -> Result<Duration> {
+        match self {
+            Ttl::Secs(n) => Ok(Duration::from_secs(*n)),
+            Ttl::Text(t) => crate::jobs::parse_duration(t).context("cache_ttl"),
+        }
+    }
+}
+
+/// `sampling = { command = "...", confirm = true }`: answer `sampling/createMessage` by running
+/// `command` with the request JSON on stdin; its stdout is the result.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SamplingEntry {
+    pub command: Option<String>,
+    /// Unset: ask before each run when interactive, run unattended otherwise. `true`: always ask
+    /// (reject when not interactive). `false`: never ask.
+    pub confirm: Option<bool>,
+}
+
+/// `[jobs]` table.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JobsEntry {
+    /// Maximum number of background jobs running at once (others wait as `queued`).
+    pub max_concurrent: Option<u32>,
 }
 
 /// Optional per-server OAuth overrides. Values may use `${VAR}` and `$(command)`;
@@ -506,6 +552,12 @@ pub struct ServerEntry {
     pub profiles: BTreeMap<String, ProfileEntry>,
     /// When `false`, never start an on-demand OAuth login for this server.
     pub interactive: Option<bool>,
+    /// Overrides the top-level `cache_ttl` for this server.
+    pub cache_ttl: Option<Ttl>,
+    /// Overrides the top-level `sampling` for this server.
+    pub sampling: Option<SamplingEntry>,
+    /// Roots offered to this server (replaces the top-level `roots`).
+    pub roots: Option<Vec<String>>,
 }
 
 /// How to reach a server, fully resolved.

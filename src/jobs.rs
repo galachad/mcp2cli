@@ -22,6 +22,8 @@ pub const EXIT_CANCELED: u8 = 130;
 pub const EXIT_TIMEOUT: u8 = 124;
 /// Env var that turns a mcp2cli process into the worker of the job in that directory.
 pub const JOB_DIR_ENV: &str = "MCP2CLI_JOB_DIR";
+/// Env var telling a worker how many jobs may run at once (set by the launcher).
+pub const JOB_SLOTS_ENV: &str = "MCP2CLI_JOB_SLOTS";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -343,6 +345,16 @@ fn redact_env(e: &str) -> String {
     }
 }
 
+/// Inline `--elicit-json` answers may hold secrets; file names and `-` are kept.
+fn redact_inline_json(v: &str) -> String {
+    let t = v.trim_start();
+    if t.starts_with('{') || t.starts_with('[') {
+        REDACTED.to_string()
+    } else {
+        v.to_string()
+    }
+}
+
 /// Copy of a command line safe to store: `--header`/`-H` and `--env`/`-e` values are redacted.
 pub fn redact_argv(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
@@ -361,6 +373,16 @@ pub fn redact_argv(args: &[String]) -> Vec<String> {
                     out.push(redact_env(v));
                 }
             }
+            "--elicit-json" => {
+                out.push(a.clone());
+                if let Some(v) = it.next() {
+                    out.push(redact_inline_json(v));
+                }
+            }
+            _ if a.starts_with("--elicit-json=") => out.push(format!(
+                "--elicit-json={}",
+                redact_inline_json(&a["--elicit-json=".len()..])
+            )),
             _ if a.starts_with("--header=") => out.push(format!(
                 "--header={}",
                 redact_header(&a["--header=".len()..])
@@ -600,6 +622,8 @@ pub struct Launch {
     pub profile: Option<String>,
     pub output: String,
     pub jq: Option<String>,
+    /// `jobs.max_concurrent`: the worker waits (status `queued`) until a slot is free.
+    pub max_concurrent: Option<u32>,
 }
 
 /// Arguments for the worker: our own argv minus `--background`/`--bg`, plus `--non-interactive`.
@@ -660,6 +684,13 @@ pub fn spawn(launch: Launch) -> Result<Job> {
     cmd.args(worker_args(&args))
         .env(JOB_DIR_ENV, &dir)
         .env("MCP2CLI_INTERACTIVE", "0")
+        .env(
+            JOB_SLOTS_ENV,
+            launch
+                .max_concurrent
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(log)
         .stderr(log2);
@@ -837,6 +868,51 @@ impl Worker {
         self.save();
     }
 
+    /// Record that the worker is waiting for a free slot (`queued`, with its pid).
+    pub fn mark_queued(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.status = Status::Queued;
+            st.pid = Some(std::process::id());
+        }
+        self.save();
+    }
+
+    /// With `jobs.max_concurrent = N`, wait until one of N slot locks is free and hold it
+    /// for the rest of the process. Returns false if the job was canceled while waiting.
+    pub async fn wait_for_slot(&self) -> bool {
+        let max: u32 = std::env::var(JOB_SLOTS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        if max == 0 {
+            return true;
+        }
+        let Ok(dir) = state_dir().map(|d| d.join("slots")) else {
+            return true;
+        };
+        if create_private_dir(&dir).is_err() {
+            return true;
+        }
+        let mut announced = false;
+        loop {
+            if let Some(f) = try_slot(&dir, max) {
+                // Keep the lock until the process exits (the OS releases it even on a crash).
+                std::mem::forget(f);
+                return true;
+            }
+            if !announced {
+                self.mark_queued();
+                eprintln!("queued: {max} background job(s) already running (jobs.max_concurrent)");
+                announced = true;
+            }
+            if cancel_requested(&self.dir) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     /// Resolves once `jobs cancel` asked this job to stop.
     pub async fn cancelled(&self) {
         loop {
@@ -846,6 +922,20 @@ impl Worker {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+}
+
+/// Try to lock one of the `max` slot files; the returned file holds the lock.
+pub fn try_slot(dir: &Path, max: u32) -> Option<std::fs::File> {
+    for i in 0..max {
+        let path = dir.join(format!("slot-{i}.lock"));
+        let Ok(f) = open_private_append(&path) else {
+            continue;
+        };
+        if fs4::FileExt::try_lock(&f).is_ok() {
+            return Some(f);
+        }
+    }
+    None
 }
 
 /// `result.json` of a finished job: `(kind, value, exit_code)`.

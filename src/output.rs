@@ -156,8 +156,14 @@ pub fn render_content_block(c: &Value) -> String {
         Some("text") => s(c, "text").unwrap_or("").to_string(),
         Some(kind @ ("image" | "audio")) => {
             let mime = s(c, "mimeType").unwrap_or("?");
+            if let Some(p) = s(c, "savedTo") {
+                let n = c.get("size").and_then(Value::as_u64).unwrap_or(0);
+                return format!("[{kind} saved to {p} ({mime}, {n} bytes)]");
+            }
             let n = s(c, "data").map(str::len).unwrap_or(0);
-            format!("[{kind}: {mime}, {n} base64 chars; use --json to get the data]")
+            format!(
+                "[{kind}: {mime}, {n} base64 chars; use --save-dir DIR to write it to a file, or --json]"
+            )
         }
         Some("resource") => c
             .get("resource")
@@ -172,9 +178,17 @@ pub fn render_resource_contents(r: &Value) -> String {
     match s(r, "text") {
         Some(t) => t.to_string(),
         None => {
+            if let Some(p) = s(r, "savedTo") {
+                let n = r.get("size").and_then(Value::as_u64).unwrap_or(0);
+                return format!(
+                    "[resource {} saved to {p} ({}, {n} bytes)]",
+                    s(r, "uri").unwrap_or("?"),
+                    s(r, "mimeType").unwrap_or("?")
+                );
+            }
             let n = s(r, "blob").map(str::len).unwrap_or(0);
             format!(
-                "[binary resource: {} {}, {n} base64 chars; use --json to get the data]",
+                "[binary resource: {} {}, {n} base64 chars; use --save-dir DIR to write it to a file, or --json]",
                 s(r, "uri").unwrap_or("?"),
                 s(r, "mimeType").unwrap_or("")
             )

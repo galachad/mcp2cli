@@ -367,6 +367,8 @@ pub struct AsMeta {
     pub device_authorization_endpoint: Option<String>,
     pub code_challenge_methods: Option<Vec<String>>,
     pub token_auth_methods: Option<Vec<String>>,
+    /// RFC 7009 token revocation endpoint, if advertised.
+    pub revocation_endpoint: Option<String>,
 }
 
 fn str_list(v: &Value, key: &str) -> Option<Vec<String>> {
@@ -390,6 +392,7 @@ impl AsMeta {
             device_authorization_endpoint: s("device_authorization_endpoint"),
             code_challenge_methods: str_list(v, "code_challenge_methods_supported"),
             token_auth_methods: str_list(v, "token_endpoint_auth_methods_supported"),
+            revocation_endpoint: s("revocation_endpoint"),
         })
     }
 
@@ -403,6 +406,7 @@ impl AsMeta {
             device_authorization_endpoint: None,
             code_challenge_methods: Some(vec!["S256".into()]),
             token_auth_methods: None,
+            revocation_endpoint: None,
         }
     }
 
@@ -511,7 +515,8 @@ async fn discover(ctx: &Ctx, http: &reqwest::Client, challenge: &Challenge) -> R
         .and_then(|v| str_list(v, "scopes_supported"))
         .unwrap_or_default();
 
-    // 2. Which authorization server?
+    // 2. Which authorization server? The configured one, else each one the resource
+    //    metadata lists, in order, until one has usable metadata.
     let configured = ctx
         .oauth
         .auth_server
@@ -519,34 +524,53 @@ async fn discover(ctx: &Ctx, http: &reqwest::Client, challenge: &Challenge) -> R
         .map(config::expand_env)
         .transpose()
         .context("oauth.auth_server")?;
-    let prm_issuer = prm
+    let prm_issuers: Vec<String> = prm
         .as_ref()
-        .and_then(|v| v.get("authorization_servers"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .map(String::from);
-    let (issuer, from_prm_or_config) = match (configured, prm_issuer) {
-        (Some(c), _) => (c, true),
-        (None, Some(p)) => (p, true),
+        .and_then(|v| str_list(v, "authorization_servers"))
+        .unwrap_or_default();
+    let (candidates, from_prm_or_config) = match configured {
+        Some(c) => (vec![c], true),
+        None if !prm_issuers.is_empty() => (prm_issuers, true),
         // No metadata at all: the spec says to try the server's own origin.
-        (None, None) => (server.origin().ascii_serialization(), false),
+        None => (vec![server.origin().ascii_serialization()], false),
     };
-    require_secure(&issuer)?;
-    let issuer_url =
-        Url::parse(&issuer).with_context(|| format!("invalid issuer URL '{issuer}'"))?;
-
-    // 3. Authorization Server Metadata (RFC 8414, then OIDC discovery).
-    for u in as_metadata_urls(&issuer_url) {
-        if let Ok(v) = get_json(http, &u).await {
-            if let Ok(meta) = AsMeta::from_json(&v, &issuer) {
-                return Ok(Discovery { meta, prm_scopes });
+    let mut failures: Vec<String> = Vec::new();
+    for issuer in &candidates {
+        if let Err(e) = require_secure(issuer) {
+            failures.push(format!("{issuer}: {e}"));
+            continue;
+        }
+        let Ok(issuer_url) = Url::parse(issuer) else {
+            failures.push(format!("{issuer}: invalid URL"));
+            continue;
+        };
+        // 3. Authorization Server Metadata (RFC 8414, then OIDC discovery).
+        for u in as_metadata_urls(&issuer_url) {
+            if let Ok(v) = get_json(http, &u).await {
+                if let Ok(meta) = AsMeta::from_json(&v, issuer) {
+                    if issuer != &candidates[0] {
+                        eprintln!("note: using authorization server {issuer}");
+                    }
+                    return Ok(Discovery { meta, prm_scopes });
+                }
             }
         }
+        failures.push(format!("{issuer}: no usable authorization server metadata"));
     }
     if from_prm_or_config {
-        bail!("could not fetch authorization server metadata for {issuer}");
+        if candidates.len() == 1 {
+            bail!(
+                "could not fetch authorization server metadata for {}",
+                candidates[0]
+            );
+        }
+        bail!(
+            "none of the authorization servers worked:\n  {}\n  hint: pick one with `oauth = {{ auth_server = \"...\" }}` in servers.toml",
+            failures.join("\n  ")
+        );
     }
+    let issuer = &candidates[0];
+    require_secure(issuer)?;
     Ok(Discovery {
         meta: AsMeta::legacy(issuer.trim_end_matches('/')),
         prm_scopes,
@@ -681,7 +705,7 @@ async fn register_client(
 
 /// Try to open `url` in a browser. Honors `MCP2CLI_BROWSER` / `BROWSER`
 /// (a command; the URL is appended as the last argument).
-fn open_browser(url: &str) -> bool {
+pub(crate) fn open_browser(url: &str) -> bool {
     let custom = std::env::var("MCP2CLI_BROWSER")
         .ok()
         .or_else(|| std::env::var("BROWSER").ok())
@@ -1062,6 +1086,7 @@ pub async fn login(ctx: &Ctx, challenge: Option<Challenge>) -> Result<String> {
     let rec = store.entry_for(ctx.key_profile(), &ctx.server_url);
     rec.issuer = Some(meta.issuer.clone());
     rec.token_endpoint = Some(meta.token_endpoint.clone());
+    rec.revocation_endpoint = meta.revocation_endpoint.clone();
     rec.token_auth_method = Some(method.clone());
     rec.resource = Some(resource);
     rec.client_id = Some(client.id.clone());
@@ -1164,6 +1189,151 @@ pub async fn token_for(ctx: &Ctx, force_refresh: bool) -> Result<Option<String>>
         }
         Err(e) => Err(e.context("refreshing the access token failed")),
     }
+}
+
+/// Union of scope lists (space-separated strings or lists), keeping first-seen order.
+pub fn union_scopes<'a>(parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        for s in p.split_whitespace() {
+            if !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The scopes granted to the stored token, if known.
+pub fn granted_scope(ctx: &Ctx) -> Option<String> {
+    Store::load(&ctx.store_path)
+        .ok()?
+        .get_for(ctx.key_profile(), &ctx.server_url)?
+        .scope
+        .clone()
+}
+
+/// Step-up authorization: log in again requesting the configured, previously granted and
+/// newly required scopes together.
+pub async fn step_up(ctx: &Ctx, required: Option<&str>, www_authenticate: &str) -> Result<String> {
+    let granted = granted_scope(ctx);
+    let configured = ctx.oauth.scopes.join(" ");
+    let scopes = union_scopes([
+        configured.as_str(),
+        granted.as_deref().unwrap_or(""),
+        required.unwrap_or(""),
+    ]);
+    let mut challenge = Challenge::parse(www_authenticate);
+    challenge.scope = Some(scopes.join(" ")).filter(|s| !s.is_empty());
+    let ctx2 = Ctx {
+        server_url: ctx.server_url.clone(),
+        profile: ctx.profile.clone(),
+        oauth: OAuthEntry {
+            scopes,
+            ..ctx.oauth.clone()
+        },
+        store_path: ctx.store_path.clone(),
+        device: ctx.device,
+    };
+    login(&ctx2, Some(challenge)).await
+}
+
+/// RFC 7009: revoke the stored refresh and access tokens. Returns the endpoint used, or
+/// `Ok(None)` when the authorization server advertises none.
+pub async fn revoke(rec: &crate::creds::ServerCreds, oauth: &OAuthEntry) -> Result<Option<String>> {
+    if rec.access_token.is_none() && rec.refresh_token.is_none() {
+        return Ok(None);
+    }
+    let http = http_client()?;
+    let endpoint = match &rec.revocation_endpoint {
+        Some(e) => Some(e.clone()),
+        // Tokens stored by older versions: look the endpoint up again.
+        None => match rec.issuer.as_deref().and_then(|i| Url::parse(i).ok()) {
+            Some(issuer) => {
+                let mut found = None;
+                for u in as_metadata_urls(&issuer) {
+                    if let Ok(v) = get_json(&http, &u).await {
+                        found = v
+                            .get("revocation_endpoint")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        break;
+                    }
+                }
+                found
+            }
+            None => None,
+        },
+    };
+    let Some(endpoint) = endpoint else {
+        return Ok(None);
+    };
+    let client_id = expand_opt(&oauth.client_id, "client_id")?
+        .or(rec.client_id.clone())
+        .context("no client id stored for this server")?;
+    let secret = if oauth.client_id.is_some() {
+        expand_opt(&oauth.client_secret, "client_secret")?
+    } else {
+        rec.client_secret.clone()
+    };
+    let method = match (&secret, rec.token_auth_method.as_deref()) {
+        (None, _) => "none".to_string(),
+        (Some(_), Some(m)) if m != "none" => m.to_string(),
+        (Some(_), _) => "client_secret_basic".to_string(),
+    };
+    let client = ClientCfg {
+        id: client_id,
+        secret,
+    };
+    let mut errors = Vec::new();
+    for (token, hint) in [
+        (&rec.refresh_token, "refresh_token"),
+        (&rec.access_token, "access_token"),
+    ] {
+        let Some(t) = token else { continue };
+        let params = vec![("token", t.clone()), ("token_type_hint", hint.to_string())];
+        // RFC 7009 §2.2: success is HTTP 200 with any (often empty) body.
+        if let Err(e) = post_revoke(&http, &endpoint, params, &client, &method).await {
+            errors.push(format!("{hint}: {e:#}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(Some(endpoint))
+    } else {
+        bail!("revocation at {endpoint} failed ({})", errors.join("; "))
+    }
+}
+
+async fn post_revoke(
+    http: &reqwest::Client,
+    endpoint: &str,
+    mut params: Vec<(&str, String)>,
+    client: &ClientCfg,
+    method: &str,
+) -> Result<()> {
+    require_secure(endpoint)?;
+    let mut req = http.post(endpoint);
+    match method {
+        "client_secret_basic" => req = req.basic_auth(&client.id, client.secret.as_deref()),
+        "client_secret_post" => {
+            params.push(("client_id", client.id.clone()));
+            if let Some(s) = &client.secret {
+                params.push(("client_secret", s.clone()));
+            }
+        }
+        _ => params.push(("client_id", client.id.clone())),
+    }
+    let resp = req
+        .form(&params)
+        .send()
+        .await
+        .with_context(|| format!("POST {endpoint} failed"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(oauth_error_from(&body, status))
 }
 
 /// Machine-readable status of the stored credentials for one server.

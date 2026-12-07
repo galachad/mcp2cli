@@ -26,6 +26,9 @@ pub struct ServerCreds {
     pub issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint: Option<String>,
+    /// RFC 7009 revocation endpoint (used by `auth logout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
     /// `none`, `client_secret_basic` or `client_secret_post`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_auth_method: Option<String>,

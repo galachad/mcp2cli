@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::io::Read;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct ValueArgs {
     /// Read the value from stdin (trailing newline stripped) instead of prompting
     #[arg(long, conflicts_with = "from_env")]
@@ -28,7 +28,7 @@ pub struct ValueArgs {
     value: Option<String>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 pub enum CredsCmd {
     /// Store an HTTP header sent with every request to a server (write-only)
     SetHeader {

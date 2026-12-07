@@ -15,6 +15,7 @@ categories = ["command-line-utilities", "development-tools"]
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+fs4 = { version = "1", features = ["sync"] }
 getrandom = "0.4.3"
 jaq-core = "3.1"
 jaq-json = { version = "2.0", features = ["serde"] }
@@ -25,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 shell-words = "1"
-tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "time", "fs", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "time", "fs", "net", "sync", "signal"] }
 toml = "0.8"
 toon-format = { version = "0.7", default-features = false }
 url = "2"
