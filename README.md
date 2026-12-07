@@ -28,7 +28,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.4.0
+VER=0.5.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -40,7 +40,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.4.0
+VER=0.5.0
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -51,7 +51,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.4.0"
+$ver = "0.5.0"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
