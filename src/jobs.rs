@@ -896,10 +896,21 @@ impl Worker {
         }
         let mut announced = false;
         loop {
-            if let Some(f) = try_slot(&dir, max) {
-                // Keep the lock until the process exits (the OS releases it even on a crash).
-                std::mem::forget(f);
-                return true;
+            match try_slot(&dir, max) {
+                Slot::Held(f) => {
+                    // Keep the lock until the process exits (the OS releases it even on a crash).
+                    std::mem::forget(f);
+                    return true;
+                }
+                Slot::Unsupported(e) => {
+                    // Never queue forever because locking does not work on this filesystem.
+                    eprintln!(
+                        "warning: cannot lock job slots in {} ({e}); running without jobs.max_concurrent",
+                        dir.display()
+                    );
+                    return true;
+                }
+                Slot::Busy => {}
             }
             if !announced {
                 self.mark_queued();
@@ -924,18 +935,48 @@ impl Worker {
     }
 }
 
-/// Try to lock one of the `max` slot files; the returned file holds the lock.
-pub fn try_slot(dir: &Path, max: u32) -> Option<std::fs::File> {
+/// Outcome of [`try_slot`].
+pub enum Slot {
+    /// This file holds the lock.
+    Held(std::fs::File),
+    /// Every slot is locked by another job.
+    Busy,
+    /// Slot files cannot be opened or locked at all (the error of the last attempt).
+    Unsupported(String),
+}
+
+/// Try to lock one of the `max` slot files.
+pub fn try_slot(dir: &Path, max: u32) -> Slot {
+    let mut busy = false;
+    let mut last_err = String::new();
     for i in 0..max {
         let path = dir.join(format!("slot-{i}.lock"));
-        let Ok(f) = open_private_append(&path) else {
-            continue;
+        // Read + write access: Windows LockFileEx refuses append-only handles.
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let f = match o.open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
         };
-        if fs4::FileExt::try_lock(&f).is_ok() {
-            return Some(f);
+        match fs4::FileExt::try_lock(&f) {
+            Ok(()) => return Slot::Held(f),
+            Err(fs4::TryLockError::WouldBlock) => busy = true,
+            Err(fs4::TryLockError::Error(e)) => last_err = e.to_string(),
         }
     }
-    None
+    if busy {
+        Slot::Busy
+    } else {
+        Slot::Unsupported(last_err)
+    }
 }
 
 /// `result.json` of a finished job: `(kind, value, exit_code)`.
@@ -964,6 +1005,23 @@ pub fn read_result(job: &Job) -> Result<Option<(String, Value, i32)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_slots_lock_and_release() {
+        let dir = std::env::temp_dir().join(format!("mcp2cli-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Slot::Held(a) = try_slot(&dir, 1) else {
+            panic!("first slot should be free")
+        };
+        assert!(matches!(try_slot(&dir, 1), Slot::Busy));
+        let Slot::Held(_b) = try_slot(&dir, 2) else {
+            panic!("second slot should be free")
+        };
+        drop(a);
+        assert!(matches!(try_slot(&dir, 1), Slot::Held(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rfc3339_formats_utc() {

@@ -102,7 +102,9 @@ impl Saver {
     pub fn new(dir: &Path, force: bool, stem: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("cannot create --save-dir {}", dir.display()))?;
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dir = std::fs::canonicalize(dir)
+            .map(strip_verbatim)
+            .unwrap_or_else(|_| dir.to_path_buf());
         Ok(Saver {
             dir,
             force,
@@ -263,6 +265,15 @@ fn replace(v: &mut Value, field: &str, path: &Path, size: usize) {
     }
 }
 
+/// Windows `canonicalize` returns `\\?\C:\...`; show plain drive paths without that prefix.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +282,22 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mcp2cli-save-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\D:\a\out")),
+            PathBuf::from(r"D:\a\out")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share")),
+            PathBuf::from(r"\\?\UNC\srv\share")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from("/tmp/x")),
+            PathBuf::from("/tmp/x")
+        );
     }
 
     #[test]
@@ -314,7 +341,7 @@ mod tests {
         assert_eq!(c[1]["size"], 9);
         let p3 = c[3]["resource"]["savedTo"].as_str().unwrap();
         assert!(p3.ends_with("evil.sh"));
-        assert!(Path::new(p3).starts_with(std::fs::canonicalize(&dir).unwrap()));
+        assert!(Path::new(p3).starts_with(strip_verbatim(std::fs::canonicalize(&dir).unwrap())));
         // A second run does not overwrite …
         let mut s2 = Saver::new(&dir, false, "img tool").unwrap();
         let mut v2 = json!({"content": [{"type": "image", "mimeType": "image/png", "data": png}]});
