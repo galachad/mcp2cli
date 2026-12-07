@@ -1,5 +1,7 @@
 # mcp2cli
 
+[![Crates.io](https://img.shields.io/crates/v/mcp2cli-rs.svg)](https://crates.io/crates/mcp2cli-rs)
+
 Turn any [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server into a command-line tool.
 
 `mcp2cli` connects to an MCP server over **stdio** or **Streamable HTTP**, performs the MCP
@@ -28,7 +30,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.5.0
+VER=0.5.1
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -40,7 +42,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.5.0
+VER=0.5.1
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -51,7 +53,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.5.0"
+$ver = "0.5.1"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
@@ -64,10 +66,17 @@ ARM64 Windows uses `aarch64-pc-windows-msvc` in the filename.
 
 ### Build from source
 
-Requires Rust 1.85 or newer.
+Requires Rust 1.85 or newer. The crates.io package is [`mcp2cli-rs`](https://crates.io/crates/mcp2cli-rs)
+(`mcp2cli` was already taken); it still installs the `mcp2cli` binary.
 
 ```sh
-cargo install --git https://github.com/galachad/mcp2cli
+cargo install mcp2cli-rs --locked
+```
+
+From git, or from a local checkout:
+
+```sh
+cargo install --git https://github.com/galachad/mcp2cli --locked
 ```
 
 Or:
@@ -546,7 +555,7 @@ Not available with `--bg`.
 ```sh
 $ mcp2cli doctor -s api
 mcp2cli
-  PASS  version          mcp2cli 0.5.0 (latest: 0.5.0)
+  PASS  version          mcp2cli 0.5.1 (latest: 0.5.1)
   PASS  config           /home/me/.config/mcp2cli/servers.toml (3 server(s))
   PASS  credentials file /home/me/.config/mcp2cli/credentials.toml
   PASS  cache            /home/me/.cache/mcp2cli (1 server list file(s))

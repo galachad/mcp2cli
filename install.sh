@@ -32,7 +32,7 @@ Usage: install.sh [options]
   --with-binary    Also install the mcp2cli binary. Prefers a prebuilt
                    GitHub Release asset for this OS/arch (Linux musl,
                    macOS universal, Windows), then falls back to
-                   `cargo install --git https://github.com/galachad/mcp2cli`.
+                   `cargo install mcp2cli-rs --locked` (or `cargo install --git https://github.com/galachad/mcp2cli --locked`).
                    Skipped if mcp2cli is already on PATH.
                    Override the install dir with MCP2CLI_BIN_DIR
                    (default: ~/.local/bin); pin a version with MCP2CLI_VERSION.
@@ -645,7 +645,7 @@ install_binary() {
     if [ -n "$_target" ]; then
       log "dry-run: would download prebuilt mcp2cli ($_target) from $REPO_URL/releases into $(pretty "$_dest")"
     fi
-    log "dry-run: cargo install --git $REPO_URL  (fallback if no prebuilt asset matches)"
+    log "dry-run: cargo install mcp2cli-rs --locked  (fallback if no prebuilt asset matches; or --git $REPO_URL)"
     return 0
   fi
 
@@ -662,8 +662,11 @@ install_binary() {
     err "install Rust from https://rustup.rs, or download a release from $REPO_URL/releases"
     return 1
   fi
-  log "Installing mcp2cli with cargo install --git $REPO_URL ..."
-  run cargo install --git "$REPO_URL"
+  log "Installing mcp2cli with cargo install mcp2cli-rs --locked ..."
+  if ! run cargo install mcp2cli-rs --locked; then
+    log "crates.io install failed; trying cargo install --git $REPO_URL --locked"
+    run cargo install --git "$REPO_URL" mcp2cli-rs --locked
+  fi
 }
 
 # --- main --------------------------------------------------------------------
@@ -722,6 +725,6 @@ else
   log "Done. Installed the mcp2cli skill to $ok location(s)."
   if [ "$opt_binary" -eq 0 ] && ! have_cmd mcp2cli; then
     log "Tip: mcp2cli is not on PATH. Re-run with --with-binary to fetch a prebuilt binary, or:"
-    log "  cargo install --git $REPO_URL"
+    log "  cargo install mcp2cli-rs --locked"
   fi
 fi

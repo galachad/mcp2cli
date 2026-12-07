@@ -2,12 +2,12 @@
 name: mcp2cli
 description: Use MCP (Model Context Protocol) servers from the command line with mcp2cli. Discover tools, call them with typed --arg/--json-args, filter with --jq, render token-efficient TOON output, store write-only API keys/tokens per server and profile, run long tool calls as background jobs (--bg, mcp2cli jobs) or MCP tasks, answer server elicitation non-interactively (--elicit-json), save images/blobs to files (--save-dir), watch resources, and diagnose setups (mcp2cli doctor). Use when connecting to an MCP server, writing ~/.config/mcp2cli/servers.toml, or invoking MCP tools from the shell.
 license: MIT
-compatibility: Requires the mcp2cli CLI (cargo install --git https://github.com/galachad/mcp2cli).
+compatibility: Requires the mcp2cli CLI (cargo install mcp2cli-rs --locked; the binary is still named mcp2cli).
 ---
 
 # mcp2cli
 
-Turn any MCP server into a CLI. Prefer `mcp2cli` over ad-hoc JSON-RPC. The binary must be on `PATH` (`mcp2cli --version`). If it is missing, tell the user to run `cargo install --git https://github.com/galachad/mcp2cli` or re-run the installer with `--with-binary`.
+Turn any MCP server into a CLI. Prefer `mcp2cli` over ad-hoc JSON-RPC. The binary must be on `PATH` (`mcp2cli --version`). If it is missing, tell the user to run `cargo install mcp2cli-rs --locked` (the binary is named `mcp2cli`) or re-run the installer with `--with-binary`.
 
 ## Connect
 

@@ -1,15 +1,24 @@
 [package]
-name = "mcp2cli"
-version = "0.5.0"
+name = "mcp2cli-rs"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Turn any MCP (Model Context Protocol) server into a command-line tool"
 license = "MIT"
 repository = "https://github.com/galachad/mcp2cli"
 homepage = "https://github.com/galachad/mcp2cli"
+documentation = "https://docs.rs/mcp2cli-rs"
 readme = "README.md"
-keywords = ["mcp", "cli", "model-context-protocol", "json-rpc", "llm"]
+keywords = ["mcp", "cli", "json-rpc", "llm", "mcp-client"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/", "docs/", "scripts/", "skills/", "install.sh"]
+
+# The crates.io name is mcp2cli-rs (`mcp2cli` is taken); the installed binary stays mcp2cli.
+default-run = "mcp2cli"
+
+[[bin]]
+name = "mcp2cli"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

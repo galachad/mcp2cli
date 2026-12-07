@@ -167,7 +167,7 @@ echo "=== --with-binary --dry-run (no cargo install) ==="
 # If mcp2cli is already on this box PATH, dry-run will say "already on PATH" — also fine.
 # Hide any real mcp2cli so we exercise the prebuilt + cargo-fallback dry-run path.
 out=$(HOME="$HOME" PATH="/usr/bin:/bin" "$INSTALL" --agent agents --global --dry-run --with-binary)
-if printf '%s\n' "$out" | grep -Eq 'cargo install --git|already on PATH'; then
+if printf '%s\n' "$out" | grep -Eq 'cargo install mcp2cli-rs|cargo install --git|already on PATH'; then
   pass=$((pass + 1))
   printf 'ok with-binary dry-run fallback message\n'
 else
