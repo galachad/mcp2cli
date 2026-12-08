@@ -423,10 +423,10 @@ struct Discovery {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
-        .build()?)
+    crate::tls::build_client(|b| {
+        b.user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+    })
 }
 
 async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
@@ -436,6 +436,7 @@ async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
         .header("Accept", "application/json")
         .send()
         .await
+        .map_err(crate::tls::annotate_tls_error)
         .with_context(|| format!("GET {url} failed"))?;
     if !resp.status().is_success() {
         bail!("GET {url} returned HTTP {}", resp.status());
@@ -462,6 +463,7 @@ async fn probe(http: &reqwest::Client, url: &str) -> Result<Option<String>> {
         .json(&body)
         .send()
         .await
+        .map_err(crate::tls::annotate_tls_error)
         .with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status();
     if status.as_u16() == 401 {
@@ -628,6 +630,7 @@ async fn post_form(
         .form(&params)
         .send()
         .await
+        .map_err(crate::tls::annotate_tls_error)
         .with_context(|| format!("POST {endpoint} failed"))?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
@@ -675,6 +678,7 @@ async fn register_client(
         .json(&body)
         .send()
         .await
+        .map_err(crate::tls::annotate_tls_error)
         .with_context(|| format!("POST {endpoint} failed"))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -1327,6 +1331,7 @@ async fn post_revoke(
         .form(&params)
         .send()
         .await
+        .map_err(crate::tls::annotate_tls_error)
         .with_context(|| format!("POST {endpoint} failed"))?;
     let status = resp.status();
     if status.is_success() {

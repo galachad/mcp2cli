@@ -31,6 +31,8 @@ pub struct Config {
     /// Background job settings.
     #[serde(default)]
     pub jobs: JobsEntry,
+    /// Extra PEM CA bundle trusted for HTTPS (also `--ca-cert` / `$MCP2CLI_CA_CERT`).
+    pub ca_cert: Option<String>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerEntry>,
 }
@@ -558,6 +560,8 @@ pub struct ServerEntry {
     pub sampling: Option<SamplingEntry>,
     /// Roots offered to this server (replaces the top-level `roots`).
     pub roots: Option<Vec<String>>,
+    /// Extra PEM CA bundle for this HTTPS server (overrides the top-level `ca_cert`).
+    pub ca_cert: Option<String>,
 }
 
 /// How to reach a server, fully resolved.

@@ -93,15 +93,16 @@ async fn latest_release() -> Result<String> {
     let url = std::env::var("MCP2CLI_RELEASES_URL").unwrap_or_else(|_| {
         "https://api.github.com/repos/galachad/mcp2cli/releases/latest".to_string()
     });
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(4))
-        .build()?;
+    let http = crate::tls::build_client(|b| {
+        b.user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(4))
+    })?;
     let v: Value = http
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await?
+        .await
+        .map_err(crate::tls::annotate_tls_error)?
         .error_for_status()?
         .json()
         .await?;
@@ -216,9 +217,56 @@ async fn global_checks(opts: &ServerOpts, no_update_check: bool, r: &mut Report)
         ),
         Err(e) => r.add("mcp2cli", "cache", Level::Warn, short(&e), None),
     }
+    if let Err(e) = crate::configure_tls(opts) {
+        r.add(
+            "mcp2cli",
+            "tls",
+            Level::Fail,
+            short(&e),
+            Some("check --ca-cert, MCP2CLI_CA_CERT, and ca_cert in servers.toml".into()),
+        );
+    } else {
+        let extra = crate::tls::extra_ca();
+        let (msg, hint) = crate::tls::doctor_summary(extra.as_ref());
+        let level = if hint
+            .as_ref()
+            .is_some_and(|h| h.starts_with("extra CA file not found"))
+        {
+            Level::Fail
+        } else if hint.is_some() {
+            Level::Warn
+        } else {
+            Level::Pass
+        };
+        r.add("mcp2cli", "tls", level, msg, hint);
+    }
 }
 
 async fn server_checks(opts: &ServerOpts, scope: &str, r: &mut Report) {
+    match crate::configure_tls(opts) {
+        Ok(()) => {
+            let extra = crate::tls::extra_ca();
+            let (msg, hint) = crate::tls::doctor_summary(extra.as_ref());
+            let level = if hint
+                .as_ref()
+                .is_some_and(|h| h.starts_with("extra CA file not found"))
+            {
+                Level::Fail
+            } else if hint.is_some() {
+                Level::Warn
+            } else {
+                Level::Pass
+            };
+            r.add(scope, "tls", level, msg, hint);
+        }
+        Err(e) => r.add(
+            scope,
+            "tls",
+            Level::Fail,
+            short(&e),
+            Some("check --ca-cert, MCP2CLI_CA_CERT, and ca_cert in servers.toml".into()),
+        ),
+    }
     // 1. Configuration and credential sources.
     let sources = crate::probe_sources(opts);
     let (target, _) = match crate::resolve_connection(opts, config::ResolveMode::Probe) {

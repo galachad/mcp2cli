@@ -228,6 +228,26 @@ headers = { Authorization = "Bearer $(gcloud auth print-access-token)" }
 
 Stdio servers' own stderr is passed through.
 
+
+## Internal CAs (HTTPS)
+
+HTTPS clients trust the bundled Mozilla roots and the OS trust store (`SSL_CERT_FILE` / `SSL_CERT_DIR` on Linux, the macOS keychain, the Windows store). If a server's certificate is signed by an internal CA, pass a PEM bundle:
+
+```sh
+mcp2cli --ca-cert /etc/corp/ca.pem -s internal tools
+# or: export MCP2CLI_CA_CERT=/etc/corp/ca.pem
+```
+
+```toml
+ca_cert = "/etc/corp/ca.pem"          # default for every server
+
+[servers.internal]
+http = "https://mcp.internal.example/mcp"
+ca_cert = "corp-ca.pem"               # overrides the top-level value
+```
+
+Precedence: `--ca-cert` > `$MCP2CLI_CA_CERT` > per-server `ca_cert` > top-level `ca_cert`. This applies to MCP HTTP, OAuth, background jobs, `watch`, and `doctor`. `mcp2cli doctor` prints a `tls` line with the trust sources.
+
 ## Troubleshooting
 
 - **`no server given`**: pass `--stdio`, `--http`, or `-s`.
@@ -243,6 +263,7 @@ Stdio servers' own stderr is passed through.
 - **`$(…)` failed or timed out**: run the command yourself; confirm it prints only the token to stdout.
 - **Invalid jq filter**: exit 2; quote the filter so the shell does not eat it.
 - **Binary results / images**: text mode summarises them; use `--save-dir DIR` to get files.
+- **TLS certificate verification failed / unknown issuer**: the server uses an internal CA. Pass `--ca-cert PEM`, set `MCP2CLI_CA_CERT`, or set `ca_cert` in `servers.toml`. `SSL_CERT_FILE` is also honoured.
 - **Anything else**: `mcp2cli doctor -s NAME`.
 - **Job `lost`**: the worker process died without recording a result; read `mcp2cli jobs logs ID`.
 - **Job failed with a 401 hint**: background jobs never log in interactively; run the printed `auth login` command, then start the job again.

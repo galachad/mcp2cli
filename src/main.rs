@@ -11,6 +11,7 @@ mod oauth;
 mod output;
 mod save;
 mod serverreq;
+mod tls;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -146,6 +147,11 @@ struct ServerOpts {
     /// Neither read nor write the list cache
     #[arg(long, global = true)]
     no_cache: bool,
+
+    /// Extra PEM CA bundle to trust for HTTPS (internal/corporate CAs).
+    /// Also `$MCP2CLI_CA_CERT`, or `ca_cert` in servers.toml.
+    #[arg(long, global = true, value_name = "PEM", env = "MCP2CLI_CA_CERT")]
+    ca_cert: Option<PathBuf>,
 }
 
 /// Where to write binary content (images, audio, blob resources).
@@ -784,7 +790,23 @@ async fn step_up(
     Ok(())
 }
 
+/// Apply `--ca-cert` / `$MCP2CLI_CA_CERT` / config `ca_cert` for this server selection.
+pub(crate) fn configure_tls(opts: &ServerOpts) -> Result<()> {
+    let (cfg, entry) = selected_entry(opts)?;
+    let config_file = config_path(opts).ok();
+    let extra = tls::choose_extra_ca(
+        opts.ca_cert.as_deref(),
+        tls::cli_flag_present(),
+        entry.as_ref().and_then(|e| e.ca_cert.as_deref()),
+        cfg.as_ref().and_then(|c| c.ca_cert.as_deref()),
+        config_file.as_deref(),
+    );
+    tls::set_extra_ca(extra);
+    Ok(())
+}
+
 async fn run(cli: Cli, worker: Option<&jobs::Worker>) -> Result<u8> {
+    configure_tls(&cli.server)?;
     let (format, jq) = resolve_format(&cli.server)?;
     if let Cmd::Jobs { action } = &cli.command {
         return cmd_jobs(&cli.server, action, format, jq.as_deref()).await;
@@ -1938,6 +1960,7 @@ async fn remote_task_request(job: &jobs::Job, method: &str) -> Result<Value> {
         roots: Vec::new(),
         refresh: false,
         no_cache: true,
+        ca_cert: None,
     };
     let target = resolve_target(&opts)?;
     if matches!(target, Target::Stdio { .. }) {

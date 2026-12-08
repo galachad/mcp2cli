@@ -162,6 +162,7 @@ Other global options (valid before or after the subcommand):
 | `--sampling-cmd "<command>"` | Answer server [sampling](#sampling) requests with an external command |
 | `--root <DIR>` | Directory offered to the server as a [root](#roots) (repeatable) |
 | `--refresh` / `--no-cache` | Bypass the [list cache](#list-cache) (`--refresh` re-fetches and updates it) |
+| `--ca-cert <PEM>` | Extra PEM CA bundle to trust for HTTPS (internal/corporate CAs). Also `$MCP2CLI_CA_CERT`, or `ca_cert` in the config |
 
 ### Subcommands
 
@@ -571,7 +572,7 @@ server api
   PASS  cache            off (set cache_ttl to enable)
 ```
 
-`doctor` checks the config, the credentials file (permissions), the cache directory, and per server: where each
+`doctor` checks the config, the credentials file (permissions), the cache directory, TLS trust (bundled Mozilla roots, the OS store, and any extra CA), and per server: where each
 sourced credential comes from (the source only, never the value), the OAuth state (expiry, refresh token), spawn or
 reachability, `initialize` and the negotiated protocol, capabilities, tool count and cache state. It never starts a
 login or prompts. Failures and warnings come with a `hint:`. `-s NAME`, `--stdio`/`--http`, or `--all` (default:
@@ -620,6 +621,39 @@ mcp2cli servers
 mcp2cli -s remote tools
 mcp2cli -s everything call echo --arg message=hi
 ```
+
+## Internal CAs and TLS
+
+Every HTTPS client (Streamable HTTP, OAuth discovery, registration, token, device and revocation requests,
+background jobs, `watch`, and `doctor`) trusts both the bundled Mozilla root certificates and the operating
+system trust store:
+
+* Linux: the system CA bundle, or `SSL_CERT_FILE` / `SSL_CERT_DIR` when either is set (those variables replace
+  the system store, not the bundled Mozilla roots).
+* macOS: the keychain (and `SSL_CERT_FILE` / `SSL_CERT_DIR` when set).
+* Windows: the system certificate store (and `SSL_CERT_FILE` / `SSL_CERT_DIR` when set).
+
+If the OS store cannot be loaded, mcp2cli warns and continues with the bundled Mozilla roots.
+
+For a certificate signed by an internal CA that is not in either store, add a PEM bundle:
+
+```sh
+mcp2cli --ca-cert /etc/corp/ca.pem --http https://mcp.internal.example/mcp tools
+export MCP2CLI_CA_CERT=/etc/corp/ca.pem
+```
+
+```toml
+# Default for every server
+ca_cert = "/etc/corp/ca.pem"
+
+[servers.internal]
+http = "https://mcp.internal.example/mcp"
+ca_cert = "corp-ca.pem"   # relative paths: current directory, then the config file's directory
+```
+
+Precedence: `--ca-cert`, then `$MCP2CLI_CA_CERT`, then the server's `ca_cert`, then the top-level `ca_cert`.
+A missing or invalid bundle is an error that names the path and where it was configured.
+`doctor` reports the TLS trust sources (bundled roots, OS store, `SSL_CERT_FILE` / `SSL_CERT_DIR`, extra CA).
 
 ## OAuth
 

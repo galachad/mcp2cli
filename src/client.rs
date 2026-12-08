@@ -329,9 +329,9 @@ impl Client {
                             .with_context(|| format!("bad value for header '{k}'"))?,
                     );
                 }
-                let client = reqwest::Client::builder()
-                    .user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
-                    .build()?;
+                let client = crate::tls::build_client(|b| {
+                    b.user_agent(concat!("mcp2cli/", env!("CARGO_PKG_VERSION")))
+                })?;
                 Transport::Http(Http {
                     client,
                     url: url.clone(),
@@ -745,6 +745,7 @@ impl Http {
             .json(msg)
             .send()
             .await
+            .map_err(crate::tls::annotate_tls_error)
             .context("HTTP request failed")?;
         Self::check(resp).await?;
         Ok(())
@@ -760,6 +761,7 @@ impl Http {
         let resp = deadline
             .run(self.builder().json(msg).send())
             .await?
+            .map_err(crate::tls::annotate_tls_error)
             .context("HTTP request failed")?;
         let resp = Self::check(resp).await?;
         if let Some(sid) = resp
@@ -849,6 +851,7 @@ impl Http {
         let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
             .await
             .map_err(|_| anyhow!("timed out opening the server's event stream"))?
+            .map_err(crate::tls::annotate_tls_error)
             .context("HTTP request failed")?;
         if resp.status().as_u16() == 405 {
             return Ok(false);

@@ -29,7 +29,8 @@ getrandom = "0.4.3"
 jaq-core = "3.1"
 jaq-json = { version = "2.0", features = ["serde"] }
 jaq-std = "3.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "json"] }
+rustls-native-certs = "0.8"
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,3 +45,7 @@ url = "2"
 lto = true
 strip = true
 codegen-units = 1
+
+[dev-dependencies]
+rcgen = "0.14.7"
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
