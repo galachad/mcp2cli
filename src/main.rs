@@ -790,6 +790,17 @@ async fn step_up(
     Ok(())
 }
 
+/// Like [`configure_tls`], but a CLI/env extra CA already selected for this
+/// process wins over the job's stored server config.
+fn configure_tls_for_job(opts: &ServerOpts) -> Result<()> {
+    if let Some(current) = tls::extra_ca() {
+        if current.source == "--ca-cert" || current.source == "MCP2CLI_CA_CERT" {
+            return Ok(());
+        }
+    }
+    configure_tls(opts)
+}
+
 /// Apply `--ca-cert` / `$MCP2CLI_CA_CERT` / config `ca_cert` for this server selection.
 pub(crate) fn configure_tls(opts: &ServerOpts) -> Result<()> {
     let (cfg, entry) = selected_entry(opts)?;
@@ -1962,6 +1973,9 @@ async fn remote_task_request(job: &jobs::Job, method: &str) -> Result<Value> {
         no_cache: true,
         ca_cert: None,
     };
+    // Re-apply TLS trust for the job's server (per-server ca_cert), keeping a
+    // `--ca-cert` / `$MCP2CLI_CA_CERT` already chosen for this process.
+    configure_tls_for_job(&opts)?;
     let target = resolve_target(&opts)?;
     if matches!(target, Target::Stdio { .. }) {
         bail!(stdio_err);

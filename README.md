@@ -30,7 +30,7 @@ Each [GitHub Release](https://github.com/galachad/mcp2cli/releases) attaches arc
 **Linux (x86_64, statically linked musl):**
 
 ```sh
-VER=0.5.1
+VER=0.5.2
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-x86_64-unknown-linux-musl.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-x86_64-unknown-linux-musl/mcp2cli" /usr/local/bin/
@@ -42,7 +42,7 @@ For ARM64 Linux, replace `x86_64` with `aarch64` in the filename. The `*-unknown
 **macOS (universal, Intel + Apple Silicon):**
 
 ```sh
-VER=0.5.1
+VER=0.5.2
 curl -fsSL "https://github.com/galachad/mcp2cli/releases/download/v${VER}/mcp2cli-${VER}-universal-apple-darwin.tar.gz" \
   | tar -xz
 sudo install -m 755 "mcp2cli-${VER}-universal-apple-darwin/mcp2cli" /usr/local/bin/
@@ -53,7 +53,7 @@ Per-architecture macOS builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`) ar
 **Windows (x86_64, PowerShell):**
 
 ```powershell
-$ver = "0.5.1"
+$ver = "0.5.2"
 $zip = "mcp2cli-$ver-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -Uri "https://github.com/galachad/mcp2cli/releases/download/v$ver/$zip" -OutFile $zip
 Expand-Archive $zip -DestinationPath .
@@ -556,12 +556,14 @@ Not available with `--bg`.
 ```sh
 $ mcp2cli doctor -s api
 mcp2cli
-  PASS  version          mcp2cli 0.5.1 (latest: 0.5.1)
+  PASS  version          mcp2cli 0.5.2 (latest: 0.5.2)
   PASS  config           /home/me/.config/mcp2cli/servers.toml (3 server(s))
   PASS  credentials file /home/me/.config/mcp2cli/credentials.toml
   PASS  cache            /home/me/.cache/mcp2cli (1 server list file(s))
+  PASS  tls              bundled Mozilla roots; OS trust store (148 cert(s)); no extra CA
 
 server api
+  PASS  tls              bundled Mozilla roots; OS trust store (148 cert(s)); no extra CA
   PASS  config           http: https://mcp.example.com/mcp
   PASS  credentials      Authorization <- store 'token'
   PASS  auth             access token expired; a refresh token is stored and will be used

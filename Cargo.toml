@@ -1,6 +1,6 @@
 [package]
 name = "mcp2cli-rs"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Turn any MCP (Model Context Protocol) server into a command-line tool"
